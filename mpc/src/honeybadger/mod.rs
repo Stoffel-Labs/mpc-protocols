@@ -2080,14 +2080,14 @@ where
         // Top up if the pool is short. Sizing lives in `PreprocDemand` and is
         // applied by `run_preprocessing` from the declared workload
         // (`add_fpdiv_ops`); FpDiv needs two PreMulC bundles at pk = k-1.
-        let need = demand_for_fpdiv(k, f);
+        let need = demand_for_fpdiv(k, f).steady_state_floor();
         let pk = k - 1;
         let mut rng = StdRng::from_rng(OsRng).unwrap();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
-                || len.random_shr < need.random_shares
+            len.beaver_triples < need.beaver_triples
+                || len.random_shr < need.random_shr
                 || len.randbit < need.randbit
                 || len.prandint < need.prandint
                 || store.premulc_len(pk) < 2
@@ -2723,11 +2723,11 @@ where
         // declared workload (`add_ltz_ops`) — nothing is computed or configured
         // here, so the online path stays a pure draw whenever the offline phase
         // was provisioned correctly.
-        let need = demand_for_ltz(k);
+        let need = demand_for_ltz(k).steady_state_floor();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
+            len.beaver_triples < need.beaver_triples
                 || len.randbit < need.randbit
                 || len.prandint < need.prandint
                 || store.premulc_len(pk) < 1
@@ -2777,11 +2777,11 @@ where
 
         // Top up if short — see the note in `ltz_on_share`. EQZ needs no PreMulC
         // bundle; its derived material is the ([r],[r^-1]) pairs KOrCS consumes.
-        let need = demand_for_eqz(k);
+        let need = demand_for_eqz(k).steady_state_floor();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
+            len.beaver_triples < need.beaver_triples
                 || len.randbit < need.randbit
                 || len.prandint < need.prandint
                 || len.rand_inv_pairs < need.rand_inv_pairs
@@ -3390,23 +3390,6 @@ where
         Ok(())
     }
 
-    /// Retires every PreMulC offline store in `sessions`, warning (not
-    /// failing) on the ones already gone. Used on the error paths of
-    /// `ensure_premulc_shares_at` so a mid-batch failure doesn't leave the
-    /// other sessions' pending outputs alive until TTL eviction.
-    async fn clear_premulc_sessions(&self, sessions: &[SessionId]) {
-        for premulc_session in sessions {
-            if let Err(e) = self
-                .preprocess
-                .premulc_offline
-                .clear_store(*premulc_session)
-                .await
-            {
-                warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
-            }
-        }
-    }
-
     /// Tops the pool up to `target` PreMulC bundles sized at exactly `pk`.
     async fn ensure_premulc_shares_at<N>(
         &mut self,
@@ -3447,7 +3430,13 @@ where
             .await
             .take_zero_shares(total)?;
 
-        let mut premulc_sessions = Vec::with_capacity(missing);
+        // One bundle at a time: generate_preprocessing already awaits its
+        // MulPub/Multiply sub-protocols before returning, so issuing every
+        // session up front buys no overlap — it only accumulates live
+        // sessions in PreMulCOfflineNode's prep store, whose admission quota
+        // (MAX_PRE_MULC_PREP_SESSIONS / n per initiator) a large declared
+        // demand then trips. Retiring each session before opening the next
+        // keeps any requested bundle count within the cap.
         for _ in 0..missing {
             let r: Vec<_> = r_pool.drain(0..pk).collect();
             let s: Vec<_> = s_pool.drain(0..pk).collect();
@@ -3475,17 +3464,17 @@ where
                     self.params.timeout,
                 )
                 .await;
-            premulc_sessions.push(premulc_session);
-            if let Err(e) = gen_result {
-                // Clear every session started so far, not just the failing
-                // one — the earlier outputs are pending collection below and
-                // would otherwise sit in the store until TTL eviction.
-                self.clear_premulc_sessions(&premulc_sessions).await;
-                return Err(e.into());
+            if gen_result.is_err() {
+                if let Err(e) = self
+                    .preprocess
+                    .premulc_offline
+                    .clear_store(premulc_session)
+                    .await
+                {
+                    warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
+                }
             }
-        }
-        let mut pending = premulc_sessions.into_iter();
-        while let Some(premulc_session) = pending.next() {
+            gen_result?;
             let result = self
                 .preprocess
                 .premulc_offline
@@ -3499,27 +3488,12 @@ where
             {
                 warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
             }
-            // Same rule as the generation loop: a failure here must clear the
-            // sessions not yet drained before propagating.
-            let (w, z, r_out) = match result {
-                Ok(out) => out,
-                Err(e) => {
-                    self.clear_premulc_sessions(pending.as_slice()).await;
-                    return Err(e.into());
-                }
-            };
-            let triples = match self
+            let (w, z, r_out) = result?;
+            let triples = self
                 .preprocessing_material
                 .lock()
                 .await
-                .take_beaver_triples(pk)
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    self.clear_premulc_sessions(pending.as_slice()).await;
-                    return Err(e);
-                }
-            };
+                .take_beaver_triples(pk)?;
             self.preprocessing_material
                 .lock()
                 .await
