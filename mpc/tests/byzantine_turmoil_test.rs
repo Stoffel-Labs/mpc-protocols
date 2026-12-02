@@ -905,3 +905,150 @@ fn output_recovers_correct_secret_despite_t_forged_shares_turmoil() {
     add_driver(&mut sim, 60);
     collect_results(sim, rx_done, n + 1);
 }
+
+/// Threshold-boundary liveness: at n = 3t + 1 with the maximum t Byzantine parties the model
+/// tolerates (here n=7, t=2 — two colluding attackers), honest RanSha must still complete. The two
+/// attackers deal their legitimate contributions (RanSha needs all n) and additionally flood forged
+/// dealer ECHOs at every honest node. Sender attribution + the byte ledger keep both floods charged
+/// to their own senders, so the five honest parties are never starved.
+#[test]
+fn ransha_survives_t_colluding_byzantine_flood_turmoil() {
+    setup_quiet_tracing();
+
+    let n_parties = 7usize;
+    let t = 2usize;
+    let instance_id = 888u32;
+    let attackers = [5usize, 6usize]; // exactly t colluding parties
+    let honest = [0usize, 1, 2, 3, 4];
+    let victim_dealer = 0u8;
+    let flood_count = 200usize;
+    let shard_len = 256usize;
+
+    let session_id =
+        SessionId::new(ProtocolType::Ransha, SessionId::pack_slot(321, 0, 0), instance_id);
+
+    let (mut sim, inner) =
+        turmoil_setup_high_capacity(n_parties, vec![], Some((10, 1000)), 8192, 8192);
+    let nodes = create_global_nodes::<Fr, Avid<SessionId>, RobustShare<Fr>, TurmoilNetwork>(
+        n_parties,
+        t,
+        0,
+        0,
+        instance_id,
+        0,
+        0,
+        unused_precision(),
+        MIN_STATISTICAL_SECURITY,
+        Duration::from_secs(45),
+        vec![],
+    );
+
+    let (tx, rx_done) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    for id in 0..n_parties {
+        let inner = inner.clone();
+        let node = nodes[id].clone();
+        let tx = tx.clone();
+
+        sim.host(format!("node{}", id), move || {
+            let inner = inner.clone();
+            let mut node = node.clone();
+            let tx = tx.clone();
+
+            async move {
+                let (network, mut rx) = TurmoilNetwork::new(SenderId::Node(id), inner).await;
+                sleep(Duration::from_millis(50)).await;
+                let network = Arc::new(network);
+                let mut rng = StdRng::from_rng(OsRng).unwrap();
+
+                match node
+                    .preprocess
+                    .share_gen
+                    .init(session_id, &mut rng, network.clone())
+                    .await
+                {
+                    Ok(()) | Err(RanShaError::NetworkError(NetworkError::SendError)) => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("node {} init error: {:?}", id, e)));
+                        return Ok(());
+                    }
+                }
+
+                if attackers.contains(&id) {
+                    let flood_net = network.clone();
+                    tokio::spawn(async move {
+                        flood_forged_echoes(
+                            flood_net,
+                            id,
+                            n_parties,
+                            victim_dealer,
+                            instance_id,
+                            &honest,
+                            flood_count,
+                            shard_len,
+                            Duration::from_millis(5),
+                        )
+                        .await;
+                    });
+                }
+
+                let result = timeout(Duration::from_secs(45), async {
+                    loop {
+                        match rx.recv().await {
+                            Some((sender, msg)) => {
+                                let sender_id = match sender {
+                                    SenderId::Node(i) => i,
+                                    SenderId::Client(i) => i,
+                                };
+                                node.process(sender_id, msg, network.clone()).await.unwrap();
+                            }
+                            None => break,
+                        }
+                        let store = node
+                            .preprocess
+                            .share_gen
+                            .get_or_create_store(session_id, node.id)
+                            .await
+                            .unwrap();
+                        if store.lock().await.state == RanShaState::Finished {
+                            break;
+                        }
+                    }
+                })
+                .await;
+
+                if result.is_err() {
+                    let _ = tx.send(Err(format!(
+                        "node {} timed out under t-colluding flood",
+                        id
+                    )));
+                    return Ok(());
+                }
+
+                let store = node
+                    .preprocess
+                    .share_gen
+                    .get_or_create_store(session_id, node.id)
+                    .await
+                    .unwrap();
+                let store = store.lock().await;
+                if store.computed_r_shares.len() != n_parties {
+                    let _ = tx.send(Err(format!(
+                        "node {} expected {} shares, got {}",
+                        id,
+                        n_parties,
+                        store.computed_r_shares.len()
+                    )));
+                    return Ok(());
+                }
+
+                let _ = tx.send(Ok(()));
+                Ok(())
+            }
+        });
+    }
+
+    drop(tx);
+    add_driver(&mut sim, 120);
+    collect_results(sim, rx_done, n_parties);
+}
