@@ -719,6 +719,12 @@ impl<Id: ProtocolSessionId> RBC for Avid<Id> {
         msg: Msg<Id>,
         net: Arc<N>,
     ) -> Result<(), RbcError> {
+        if msg.sender_id >= self.n {
+            return Err(RbcError::Internal(format!(
+                "sender id {} is out of range: expected 0 <= id < n (n = {})",
+                msg.sender_id, self.n
+            )));
+        }
         match &msg.msg_type {
             GenericMsgType::Avid(msg_type) => match msg_type {
                 MsgTypeAvid::Send => self.send_handler(msg, net).await?,
