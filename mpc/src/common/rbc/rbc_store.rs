@@ -5,13 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Notify;
 
-use super::{ShardError, MAX_PAYLOAD_SIZE};
-
-/// Hard cap on a single AVID fingerprint (`root || Merkle proof`). An honest proof is at most
-/// `ceil(log2(n))` 32-byte hashes; `n` is capped at 255 (`n_parties > 255` rejected at node
-/// setup), so 8 layers is the real worst case. 64 layers leaves generous headroom — see
-/// `AvidStore::insert_fingerprint`'s doc for why this cap exists at all.
-const MAX_FINGERPRINT_BYTES: usize = 64 * 32;
+use super::{ShardError, MAX_FINGERPRINT_BYTES, MAX_PAYLOAD_SIZE};
 use crate::common::ProtocolSessionId;
 /// Generic message type used in Reliable Broadcast (RBC) communication.
 ///
@@ -474,17 +468,14 @@ impl AvidStore {
         }
     }
 
-    /// Inserts fingerprint/merkle proof for a given root and sender ID. Unlike `insert_shard`,
-    /// this has no cross-session byte ledger — a hard per-call cap is enough, because (unlike a
-    /// shard, whose honest size depends on the dealt payload) a Merkle proof's honest size is
-    /// fixed by the committee size alone: `MerkleProof::try_from` (rs_merkle, `DirectHashesOrder`)
-    /// parses a flat concatenation of 32-byte hashes, one per tree layer, and this crate caps
-    /// committee size at 255 (`n_parties > 255` is rejected at node setup), so an honest proof
-    /// never exceeds 8 layers * 32 bytes. `MAX_FINGERPRINT_BYTES` leaves generous headroom while
-    /// still rejecting the attack this closes: `verify_merkle` ignores surplus proof bytes beyond
-    /// what the tree needs (confirmed against rs_merkle's own decoder), so without this cap a
-    /// proof could be padded to the full message-size limit and still verify, letting a single
-    /// Merkle-valid ECHO/READY retain unbounded bytes per (root, sender) with no accounting at all.
+    /// Inserts fingerprint/merkle proof for a given root and sender ID. The real enforcement
+    /// point is `verify_merkle` (utils.rs), which rejects an oversized proof before any caller
+    /// can reach `insert_shard`/`insert_fingerprint` at all — earlier in the call chain, a
+    /// rejection here can't leave `insert_shard`'s prior mutation (e.g. an empty shard, charged
+    /// nothing by the byte ledger) orphaned in `self.shards` with no corresponding fingerprint
+    /// and no cap on how many distinct roots repeat it. This check is kept as defense in depth
+    /// for any caller that bypasses `verify_merkle` (same `MAX_FINGERPRINT_BYTES`, so the two
+    /// checks can't diverge) — see `MAX_FINGERPRINT_BYTES`'s doc for the sizing rationale.
     pub fn insert_fingerprint(
         &mut self,
         root: Vec<u8>,

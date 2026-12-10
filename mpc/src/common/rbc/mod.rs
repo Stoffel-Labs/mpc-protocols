@@ -8,6 +8,14 @@ use thiserror::Error;
 
 pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024; // 10 MiB, matches network layer limit
 
+/// Hard cap on a single AVID fingerprint (`root || Merkle proof`). An honest proof is at most
+/// `ceil(log2(n))` 32-byte hashes; `n` is capped at 255 (`n_parties > 255` rejected at node
+/// setup), so 8 layers is the real worst case. 64 layers leaves generous headroom. Shared by
+/// `verify_merkle` (utils.rs), which rejects an oversized proof before any session state is
+/// touched, and `AvidStore::insert_fingerprint` (rbc_store.rs), kept as defense in depth against
+/// a future caller that bypasses `verify_merkle` — one constant so the two checks can't diverge.
+pub const MAX_FINGERPRINT_BYTES: usize = 64 * 32;
+
 #[derive(Error, Debug)]
 pub enum ShardError {
     #[error("Invalid shard configuration: {0}")]
