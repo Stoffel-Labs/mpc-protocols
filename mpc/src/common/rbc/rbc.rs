@@ -719,7 +719,15 @@ impl<Id: ProtocolSessionId> RBC for Avid<Id> {
         msg: Msg<Id>,
         net: Arc<N>,
     ) -> Result<(), RbcError> {
-        if msg.sender_id >= self.n {
+        // Echo/Ready are relay/vote messages and must come from a committee member. Send is the
+        // dealer's own message, and the dealer may legitimately be a client outside 0..n — the
+        // Input protocol's carve-out (Avid::init embeds self.id, the dealer's own id, as
+        // sender_id) — so the committee-range guard must not apply to it.
+        let requires_committee_sender = matches!(
+            msg.msg_type,
+            GenericMsgType::Avid(MsgTypeAvid::Echo) | GenericMsgType::Avid(MsgTypeAvid::Ready)
+        );
+        if requires_committee_sender && msg.sender_id >= self.n {
             return Err(RbcError::Internal(format!(
                 "sender id {} is out of range: expected 0 <= id < n (n = {})",
                 msg.sender_id, self.n
