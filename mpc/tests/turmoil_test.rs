@@ -2081,7 +2081,6 @@ fn fpdiv_const_e2e(
         denom_fix.push(denom_clear.clone());
     }
 
-
     // RandBits: m bits
     let mut r_bits = vec![Vec::new(); n_parties];
     for j in 0..m {
@@ -2121,7 +2120,10 @@ fn fpdiv_const_e2e(
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         for (pid, node) in nodes.iter_mut().enumerate() {
             let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<Fr>::new(
-                pid, n_parties, t, &dealt[pid],
+                pid,
+                n_parties,
+                t,
+                &dealt[pid],
             )
             .unwrap();
             node.preprocess.prand_int.install_prss_keys(keys).await;

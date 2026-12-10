@@ -370,13 +370,17 @@ async fn prandint_via_prss_needs_no_network() {
 
     let mut rng = test_rng();
     let dealt = crate::utils::prss_utils::deal_keys(n, t, &mut rng);
-    let sid = SessionId::new(ProtocolType::PRandInt, SessionId::pack_slot(0, 0, 0), instance_id);
+    let sid = SessionId::new(
+        ProtocolType::PRandInt,
+        SessionId::pack_slot(0, 0, 0),
+        instance_id,
+    );
 
     let mut nodes: Vec<PRandIntNode<G, Avid<SessionId>>> = Vec::with_capacity(n);
     for i in 0..n {
         let node = PRandIntNode::new(i, n, t, t + 1).unwrap();
-        let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<G>::new(i, n, t, &dealt[i])
-            .unwrap();
+        let keys =
+            stoffelcrypto::honeybadger::prss::prss::PrssKeys::<G>::new(i, n, t, &dealt[i]).unwrap();
         node.install_prss_keys(keys).await;
         nodes.push(node);
     }
@@ -384,11 +388,7 @@ async fn prandint_via_prss_needs_no_network() {
     // No network is constructed anywhere in this test -- that is the point.
     let mut per_party: Vec<Vec<RobustShare<G>>> = Vec::with_capacity(n);
     for node in &nodes {
-        per_party.push(
-            node.generate_prss_at(sid, 0, count, bits)
-                .await
-                .unwrap(),
-        );
+        per_party.push(node.generate_prss_at(sid, 0, count, bits).await.unwrap());
     }
 
     let n_tsets = (0..n).combinations(t).count();
@@ -412,8 +412,11 @@ async fn prandint_via_prss_needs_no_network() {
         .unwrap();
     assert_eq!(again, per_party[0]);
 
-    let different_sid =
-        SessionId::new(ProtocolType::PRandInt, SessionId::pack_slot(0, 0, 0), instance_id + 1);
+    let different_sid = SessionId::new(
+        ProtocolType::PRandInt,
+        SessionId::pack_slot(0, 0, 0),
+        instance_id + 1,
+    );
     let different = nodes[0]
         .generate_prss_at(different_sid, 0, count, bits)
         .await

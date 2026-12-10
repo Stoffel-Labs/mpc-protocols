@@ -900,13 +900,21 @@ mod tests {
         // Two senders back root_a, which commits the session at t = 1.
         for sender in 0..2 {
             store
-                .insert_shard(root_a.clone(), sender, vec![0u8; 10], 2, usize::MAX, usize::MAX)
+                .insert_shard(
+                    root_a.clone(),
+                    sender,
+                    vec![0u8; 10],
+                    2,
+                    usize::MAX,
+                    usize::MAX,
+                )
                 .unwrap();
             store.increment_echo(&root_a);
         }
         assert!(store.try_commit_root(&root_a, 2), "root_a must commit");
 
-        let result = store.insert_shard(root_b.clone(), 2, vec![0u8; 10], 2, usize::MAX, usize::MAX);
+        let result =
+            store.insert_shard(root_b.clone(), 2, vec![0u8; 10], 2, usize::MAX, usize::MAX);
         assert!(result.is_err(), "mismatched root must be rejected");
         assert!(
             !store.shards.contains_key(&root_b),
@@ -941,7 +949,14 @@ mod tests {
         // The honest root still gets in, and wins once corroborated.
         for sender in 0..2 {
             store
-                .insert_shard(honest.clone(), sender, vec![0u8; 10], 2, usize::MAX, usize::MAX)
+                .insert_shard(
+                    honest.clone(),
+                    sender,
+                    vec![0u8; 10],
+                    2,
+                    usize::MAX,
+                    usize::MAX,
+                )
                 .unwrap();
             store.increment_echo(&honest);
         }
@@ -986,10 +1001,24 @@ mod tests {
         // Worst case: every sender backs a distinct root via ECHO, and another via READY.
         for sender in 0..n {
             store
-                .insert_shard(vec![sender as u8; 32], sender, vec![0u8; 10], 2, usize::MAX, usize::MAX)
+                .insert_shard(
+                    vec![sender as u8; 32],
+                    sender,
+                    vec![0u8; 10],
+                    2,
+                    usize::MAX,
+                    usize::MAX,
+                )
                 .unwrap();
             store
-                .insert_shard(vec![(100 + sender) as u8; 32], sender, vec![0u8; 10], 2, usize::MAX, usize::MAX)
+                .insert_shard(
+                    vec![(100 + sender) as u8; 32],
+                    sender,
+                    vec![0u8; 10],
+                    2,
+                    usize::MAX,
+                    usize::MAX,
+                )
                 .unwrap();
         }
 
@@ -1020,7 +1049,10 @@ mod tests {
             }
             stores.push(store); // keep alive so Drop doesn't release mid-loop
         }
-        assert_eq!(inserted, 2, "only two 40-byte shards fit under a 100-byte cap");
+        assert_eq!(
+            inserted, 2,
+            "only two 40-byte shards fit under a 100-byte cap"
+        );
         assert_eq!(ledger.lock().unwrap().sender_bytes(7), 80);
         assert!(ledger.lock().unwrap().global_bytes() <= global_cap);
     }
@@ -1087,7 +1119,11 @@ mod tests {
         store
             .insert_shard(loser.clone(), 3, vec![0u8; 30], 2, 10_000, 10_000)
             .unwrap();
-        assert_eq!(ledger.lock().unwrap().global_bytes(), 90, "3 shards charged");
+        assert_eq!(
+            ledger.lock().unwrap().global_bytes(),
+            90,
+            "3 shards charged"
+        );
 
         assert!(store.try_commit_root(&winner, 2));
         assert_eq!(

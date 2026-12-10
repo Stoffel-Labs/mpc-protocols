@@ -2113,7 +2113,13 @@ where
             let mut store = self.preprocessing_material.lock().await;
             let bitdec_suf_mul_inv_prep = store.take_premulc_prep(pk)?;
             let sufor_prep = store.take_premulc_prep(pk)?;
-            store.build_fpdiv_prep(&mut local_prandint, k, f, bitdec_suf_mul_inv_prep, sufor_prep)?
+            store.build_fpdiv_prep(
+                &mut local_prandint,
+                k,
+                f,
+                bitdec_suf_mul_inv_prep,
+                sufor_prep,
+            )?
         };
 
         let (c, z) = self

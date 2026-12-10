@@ -524,9 +524,7 @@ impl<F: FftField, R: RBC<Id = SessionId>> InputClient<F, R> {
                     // so the next arriving share retries, rather than failing on what may be an
                     // honest sender's message. Mirrors OutputClient::output_handler's identical
                     // quorum guard.
-                    Err(InterpolateError::DecodingError(_))
-                        if d.received_shares.len() < self.n =>
-                    {
+                    Err(InterpolateError::DecodingError(_)) if d.received_shares.len() < self.n => {
                         return Ok(());
                     }
                     Err(e) => return Err(e.into()),
@@ -660,7 +658,11 @@ pub mod tests {
         bad.share[0] += Fr::from(1u64);
 
         client
-            .process(0, msg_from(shares_vec[0].clone(), 0), client_network.clone())
+            .process(
+                0,
+                msg_from(shares_vec[0].clone(), 0),
+                client_network.clone(),
+            )
             .await
             .unwrap();
         client
@@ -668,14 +670,22 @@ pub mod tests {
             .await
             .expect("bad share at the quorum must not fail the client's reconstruction");
         client
-            .process(2, msg_from(shares_vec[2].clone(), 2), client_network.clone())
+            .process(
+                2,
+                msg_from(shares_vec[2].clone(), 2),
+                client_network.clone(),
+            )
             .await
             .expect("bad share at the quorum must not fail the client's reconstruction");
 
         // The 4th share gives OEC the degree+t+2 points it needs to correct the bad one, and the
         // masked-input broadcast should now go out without error.
         client
-            .process(3, msg_from(shares_vec[3].clone(), 3), client_network.clone())
+            .process(
+                3,
+                msg_from(shares_vec[3].clone(), 3),
+                client_network.clone(),
+            )
             .await
             .expect("the 4th share must let reconstruction and broadcast succeed");
     }

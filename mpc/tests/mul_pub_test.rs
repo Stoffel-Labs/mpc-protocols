@@ -326,10 +326,7 @@ async fn test_receive_shares_wrong_degree_rejected() {
     // this node's own batch_size is locally trusted (the batch_size-adoption fix), so the
     // degree check below — which runs after that gate — needs the state set first.
     {
-        let binding = node
-            .get_or_create_store(session_id, node.id)
-            .await
-            .unwrap();
+        let binding = node.get_or_create_store(session_id, node.id).await.unwrap();
         let mut store = binding.lock().await;
         store.batch_size = 1;
         store.state = ZeroShaState::Initialized;

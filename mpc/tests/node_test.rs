@@ -1081,7 +1081,10 @@ async fn fpmul_e2e() {
     let dealt = crate::utils::prss_utils::deal_keys(n_parties, t, &mut rng);
     for (pid, node) in nodes.iter_mut().enumerate() {
         let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<Fr>::new(
-            pid, n_parties, t, &dealt[pid],
+            pid,
+            n_parties,
+            t,
+            &dealt[pid],
         )
         .unwrap();
         node.preprocess.prand_int.install_prss_keys(keys).await;
@@ -1211,7 +1214,10 @@ async fn fpmul_e2e_with_preprocessing() {
         // has no positional slot for it above, so it's set directly here.
         node.params.extra_demand.zero_shares = n_randbit;
         let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<Fr>::new(
-            pid, n_parties, t, &dealt[pid],
+            pid,
+            n_parties,
+            t,
+            &dealt[pid],
         )
         .unwrap();
         node.preprocess.prand_int.install_prss_keys(keys).await;
@@ -1719,7 +1725,10 @@ async fn fpdiv_const_e2e() {
     let dealt = crate::utils::prss_utils::deal_keys(n_parties, t, &mut rng);
     for (pid, node) in nodes.iter_mut().enumerate() {
         let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<Fr>::new(
-            pid, n_parties, t, &dealt[pid],
+            pid,
+            n_parties,
+            t,
+            &dealt[pid],
         )
         .unwrap();
         node.preprocess.prand_int.install_prss_keys(keys).await;
@@ -1963,7 +1972,11 @@ async fn prss_setup_from_riss_then_local_masks() {
     // From here on, masks are derived with no messages at all.
     let count = 5;
     let bits = nodes[0].params.mask_bits();
-    let sid = SessionId::new(ProtocolType::PRandInt, SessionId::pack_slot(0, 0, 0), instance_id);
+    let sid = SessionId::new(
+        ProtocolType::PRandInt,
+        SessionId::pack_slot(0, 0, 0),
+        instance_id,
+    );
     let mut per_party: Vec<Vec<RobustShare<Fr>>> = Vec::with_capacity(n_parties);
     for node in &nodes {
         per_party.push(
@@ -1985,8 +1998,11 @@ async fn prss_setup_from_riss_then_local_masks() {
     }
 
     // Two distinct sets of keys must not collide: a second instance derives different masks.
-    let other_sid =
-        SessionId::new(ProtocolType::PRandInt, SessionId::pack_slot(0, 0, 0), instance_id + 1);
+    let other_sid = SessionId::new(
+        ProtocolType::PRandInt,
+        SessionId::pack_slot(0, 0, 0),
+        instance_id + 1,
+    );
     let other = nodes[0]
         .preprocess
         .prand_int
@@ -2069,7 +2085,11 @@ async fn setup_prss_keys_concurrent_clones_do_not_race() {
     // finished[0] and finished[1] are party 0's two racing clones.
     let count = 4;
     let bits = finished[0].params.mask_bits();
-    let sid = SessionId::new(ProtocolType::PRandInt, SessionId::pack_slot(0, 0, 0), instance_id);
+    let sid = SessionId::new(
+        ProtocolType::PRandInt,
+        SessionId::pack_slot(0, 0, 0),
+        instance_id,
+    );
     let masks_a = finished[0]
         .preprocess
         .prand_int
@@ -2381,7 +2401,10 @@ async fn ltz_int_e2e_pool_serves_several_widths() {
         node.params.add_ltz_ops(8, 2);
         node.params.add_ltz_ops(16, 1);
         let keys = stoffelcrypto::honeybadger::prss::prss::PrssKeys::<Fr>::new(
-            pid, n_parties, t, &dealt[pid],
+            pid,
+            n_parties,
+            t,
+            &dealt[pid],
         )
         .unwrap();
         node.preprocess.prand_int.install_prss_keys(keys).await;

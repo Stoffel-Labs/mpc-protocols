@@ -54,8 +54,11 @@ fn ransha_survives_forged_dealer_echo_flood_turmoil() {
     let flood_count = 400usize;
     let shard_len = 256usize;
 
-    let session_id =
-        SessionId::new(ProtocolType::Ransha, SessionId::pack_slot(123, 0, 0), instance_id);
+    let session_id = SessionId::new(
+        ProtocolType::Ransha,
+        SessionId::pack_slot(123, 0, 0),
+        instance_id,
+    );
 
     // Enlarged TCP + inbound buffers so turmoil can absorb the finite forged-ECHO burst instead of
     // panicking "socket buffer full" (a simulation limit, not honest-node behavior).
@@ -461,8 +464,11 @@ fn ransha_converges_after_held_node_links_released_turmoil() {
     let instance_id = 444u32;
     let held = 2usize; // the node whose links are withheld then released
 
-    let session_id =
-        SessionId::new(ProtocolType::Ransha, SessionId::pack_slot(77, 0, 0), instance_id);
+    let session_id = SessionId::new(
+        ProtocolType::Ransha,
+        SessionId::pack_slot(77, 0, 0),
+        instance_id,
+    );
 
     let (mut sim, inner) =
         turmoil_setup_high_capacity(n_parties, vec![], Some((10, 500)), 4096, 4096);
@@ -643,7 +649,8 @@ fn malformed_rbc_metadata_is_rejected_without_panic_turmoil() {
                 let (sender, msg) = match got {
                     Ok(Some(pair)) => pair,
                     _ => {
-                        let _ = tx.send(Err("observer never received the malformed message".into()));
+                        let _ =
+                            tx.send(Err("observer never received the malformed message".into()));
                         return Ok(());
                     }
                 };
@@ -764,8 +771,9 @@ fn consensus_node_cannot_pose_as_input_client_turmoil() {
 
                 let ledger = node.preprocess.input.rbc.byte_ledger.lock().unwrap();
                 if ledger.sender_bytes(attacker) != 0 {
-                    let _ =
-                        tx.send(Err("rejected input broadcast still charged the ledger".into()));
+                    let _ = tx.send(Err(
+                        "rejected input broadcast still charged the ledger".into()
+                    ));
                     return Ok(());
                 }
 
@@ -924,8 +932,11 @@ fn ransha_survives_t_colluding_byzantine_flood_turmoil() {
     let flood_count = 200usize;
     let shard_len = 256usize;
 
-    let session_id =
-        SessionId::new(ProtocolType::Ransha, SessionId::pack_slot(321, 0, 0), instance_id);
+    let session_id = SessionId::new(
+        ProtocolType::Ransha,
+        SessionId::pack_slot(321, 0, 0),
+        instance_id,
+    );
 
     let (mut sim, inner) =
         turmoil_setup_high_capacity(n_parties, vec![], Some((10, 1000)), 8192, 8192);

@@ -580,7 +580,8 @@ where
         bitdec_suf_mul_inv_prep: PreMulCPrep<F>,
         sufor_prep: PreMulCPrep<F>,
     ) -> Result<FpDivPrep<F>, HoneyBadgerError> {
-        let bitdec_prep = self.build_premod2m_prep(local_prandint, k - 1, bitdec_suf_mul_inv_prep)?;
+        let bitdec_prep =
+            self.build_premod2m_prep(local_prandint, k - 1, bitdec_suf_mul_inv_prep)?;
 
         // SufOr runs on k-1 inputs (AppRec's xor_bits); PreOrC needs a Mod2
         // call for each of those but the first — see suf_or.rs.
@@ -657,10 +658,19 @@ mod test {
         assert_eq!(d.triples, 187, "sizing total unchanged by this fix");
 
         let floor = d.steady_state_floor();
-        assert_eq!(floor.beaver_triples, 62, "post-build remainder, not the 187 sizing total");
-        assert_eq!(floor.random_shr, 0, "fully spent building RandBit outputs + the bundle");
+        assert_eq!(
+            floor.beaver_triples, 62,
+            "post-build remainder, not the 187 sizing total"
+        );
+        assert_eq!(
+            floor.random_shr, 0,
+            "fully spent building RandBit outputs + the bundle"
+        );
         assert_eq!(floor.randbit, 126);
-        assert_eq!(d.prandint, 64, "per-operation one-shot draw total, unaffected by this fix");
+        assert_eq!(
+            d.prandint, 64,
+            "per-operation one-shot draw total, unaffected by this fix"
+        );
     }
 
     #[test]
@@ -685,8 +695,14 @@ mod test {
         let pk = 63;
         let premulc_triples = 2 * (2 * pk - 1);
         let premulc_random = 2 * 2 * pk;
-        assert_eq!(d.steady_state_floor().beaver_triples, d.triples - premulc_triples);
-        assert_eq!(d.steady_state_floor().random_shr, d.random_shares.saturating_sub(premulc_random + d.randbit));
+        assert_eq!(
+            d.steady_state_floor().beaver_triples,
+            d.triples - premulc_triples
+        );
+        assert_eq!(
+            d.steady_state_floor().random_shr,
+            d.random_shares.saturating_sub(premulc_random + d.randbit)
+        );
     }
 
     #[test]

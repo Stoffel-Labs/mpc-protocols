@@ -40,9 +40,7 @@ use stoffelcrypto::{
     },
 };
 use stoffelmpc_network::fake_network::{FakeInnerNetwork, FakeNetwork, FakeNetworkConfig};
-use stoffelnet::network_utils::{
-    ClientId, Network, NetworkError, PartyId, VerifiedOrdering,
-};
+use stoffelnet::network_utils::{ClientId, Network, NetworkError, PartyId, VerifiedOrdering};
 
 type Node = HoneyBadgerMPCNode<Fr, Avid<SessionId>>;
 
@@ -69,17 +67,25 @@ impl<N: Network + Send + Sync> Network for CountingNet<N> {
     type NetworkConfig = N::NetworkConfig;
 
     async fn send(&self, recipient: PartyId, message: &[u8]) -> Result<usize, NetworkError> {
-        self.tally.bytes_sent.fetch_add(message.len() as u64, Ordering::Relaxed);
+        self.tally
+            .bytes_sent
+            .fetch_add(message.len() as u64, Ordering::Relaxed);
         self.inner.send(recipient, message).await
     }
 
     async fn broadcast(&self, message: &[u8]) -> Result<usize, NetworkError> {
         let n = self.inner.party_count() as u64;
-        self.tally.bytes_sent.fetch_add(message.len() as u64 * n, Ordering::Relaxed);
+        self.tally
+            .bytes_sent
+            .fetch_add(message.len() as u64 * n, Ordering::Relaxed);
         self.inner.broadcast(message).await
     }
 
-    async fn send_to_client(&self, client: ClientId, message: &[u8]) -> Result<usize, NetworkError> {
+    async fn send_to_client(
+        &self,
+        client: ClientId,
+        message: &[u8],
+    ) -> Result<usize, NetworkError> {
         self.inner.send_to_client(client, message).await
     }
     fn parties(&self) -> Vec<&Self::NodeType> {
@@ -147,7 +153,15 @@ async fn measure_ltz_batch(n: usize, t: usize, batch: usize) {
         })
         .collect();
 
-    let opts = HoneyBadgerMPCNodeOpts::new(n, t, 777, crate::utils::test_utils::unused_precision(), MIN_STATISTICAL_SECURITY, Duration::from_secs(60)).unwrap();
+    let opts = HoneyBadgerMPCNodeOpts::new(
+        n,
+        t,
+        777,
+        crate::utils::test_utils::unused_precision(),
+        MIN_STATISTICAL_SECURITY,
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let mut nodes: Vec<Node> = (0..n)
         .map(|id| {
             <Node as MPCProtocol<Fr, RobustShare<Fr>, CountingNet<FakeNetwork>>>::setup(
@@ -170,10 +184,10 @@ async fn measure_ltz_batch(n: usize, t: usize, batch: usize) {
     );
 
     let x: i128 = -5; // small, fits any K >= 3
-    // One sharing of `x`, split n ways — not one independent sharing per
-    // party, which would hand each party a share of an unrelated polynomial
-    // (ark_std::test_rng() is thread_rng()-backed, not fixed-seed, unless
-    // DETERMINISTIC_TEST_RNG=1) and abort the first real reveal.
+                      // One sharing of `x`, split n ways — not one independent sharing per
+                      // party, which would hand each party a share of an unrelated polynomial
+                      // (ark_std::test_rng() is thread_rng()-backed, not fixed-seed, unless
+                      // DETERMINISTIC_TEST_RNG=1) and abort the first real reveal.
     let shares = share_i128(x, n, t);
     let mut handles = Vec::new();
     for pid in 0..n {
@@ -223,7 +237,15 @@ async fn measure_eqz_batch(n: usize, t: usize, batch: usize) {
         })
         .collect();
 
-    let opts = HoneyBadgerMPCNodeOpts::new(n, t, 778, crate::utils::test_utils::unused_precision(), MIN_STATISTICAL_SECURITY, Duration::from_secs(60)).unwrap();
+    let opts = HoneyBadgerMPCNodeOpts::new(
+        n,
+        t,
+        778,
+        crate::utils::test_utils::unused_precision(),
+        MIN_STATISTICAL_SECURITY,
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let mut nodes: Vec<Node> = (0..n)
         .map(|id| {
             <Node as MPCProtocol<Fr, RobustShare<Fr>, CountingNet<FakeNetwork>>>::setup(
@@ -246,7 +268,7 @@ async fn measure_eqz_batch(n: usize, t: usize, batch: usize) {
     );
 
     let x: i128 = 5; // small non-zero, fits any K >= 3
-    // See measure_ltz_batch: one sharing of `x`, split n ways.
+                     // See measure_ltz_batch: one sharing of `x`, split n ways.
     let shares = share_i128(x, n, t);
     let mut handles = Vec::new();
     for pid in 0..n {
@@ -300,9 +322,27 @@ macro_rules! f_side_suite {
 
 f_side_suite!(measured_ltz_batch1_n4, measured_eqz_batch1_n4, 4, 1, 1);
 f_side_suite!(measured_ltz_batch1_n10, measured_eqz_batch1_n10, 10, 3, 1);
-f_side_suite!(measured_ltz_batch10_n10, measured_eqz_batch10_n10, 10, 3, 10);
-f_side_suite!(measured_ltz_batch50_n10, measured_eqz_batch50_n10, 10, 3, 50);
-f_side_suite!(measured_ltz_batch200_n10, measured_eqz_batch200_n10, 10, 3, 200);
+f_side_suite!(
+    measured_ltz_batch10_n10,
+    measured_eqz_batch10_n10,
+    10,
+    3,
+    10
+);
+f_side_suite!(
+    measured_ltz_batch50_n10,
+    measured_eqz_batch50_n10,
+    10,
+    3,
+    50
+);
+f_side_suite!(
+    measured_ltz_batch200_n10,
+    measured_eqz_batch200_n10,
+    10,
+    3,
+    200
+);
 
 // ── Offline (preprocessing generation) vs online (the protocol itself) split ──────────────────
 //
@@ -398,7 +438,10 @@ async fn measure_ltz_split(n: usize, t: usize, batch: usize) {
     }
     for i in 0..batch {
         let outputs: Vec<_> = per_party_results.iter().map(|r| r[i].clone()).collect();
-        assert!(reconstruct_bit(outputs, n, t).await, "ltz_int({x}) call {i} should be true");
+        assert!(
+            reconstruct_bit(outputs, n, t).await,
+            "ltz_int({x}) call {i} should be true"
+        );
     }
 
     let total_bytes = tally.bytes_sent.load(Ordering::Relaxed);
@@ -494,7 +537,10 @@ async fn measure_eqz_split(n: usize, t: usize, batch: usize) {
     }
     for i in 0..batch {
         let outputs: Vec<_> = per_party_results.iter().map(|r| r[i].clone()).collect();
-        assert!(!reconstruct_bit(outputs, n, t).await, "eqz_int({x}) call {i} should be false");
+        assert!(
+            !reconstruct_bit(outputs, n, t).await,
+            "eqz_int({x}) call {i} should be false"
+        );
     }
 
     let total_bytes = tally.bytes_sent.load(Ordering::Relaxed);
