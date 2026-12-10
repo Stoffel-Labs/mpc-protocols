@@ -958,7 +958,7 @@ impl<Id: ProtocolSessionId> Avid<Id> {
             );
             return Ok(());
         }
-        store.insert_fingerprint(root.clone(), msg.sender_id, proof_bytes);
+        store.insert_fingerprint(root.clone(), msg.sender_id, proof_bytes)?;
         store.increment_echo(&root);
         store.set_echo_sent(msg.sender_id);
         let threshold = usize::max((self.n + self.t + 2) / 2, self.k);
@@ -1077,7 +1077,7 @@ impl<Id: ProtocolSessionId> Avid<Id> {
             );
             return Ok(());
         }
-        store.insert_fingerprint(root.clone(), msg.sender_id, proof_bytes);
+        store.insert_fingerprint(root.clone(), msg.sender_id, proof_bytes)?;
         store.increment_ready(&root);
         store.set_ready_sent(msg.sender_id);
         let threshold = usize::max((self.n + self.t + 2) / 2, self.k);

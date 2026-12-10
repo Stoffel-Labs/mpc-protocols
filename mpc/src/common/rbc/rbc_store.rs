@@ -6,6 +6,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Notify;
 
 use super::{ShardError, MAX_PAYLOAD_SIZE};
+
+/// Hard cap on a single AVID fingerprint (`root || Merkle proof`). An honest proof is at most
+/// `ceil(log2(n))` 32-byte hashes; `n` is capped at 255 (`n_parties > 255` rejected at node
+/// setup), so 8 layers is the real worst case. 64 layers leaves generous headroom — see
+/// `AvidStore::insert_fingerprint`'s doc for why this cap exists at all.
+const MAX_FINGERPRINT_BYTES: usize = 64 * 32;
 use crate::common::ProtocolSessionId;
 /// Generic message type used in Reliable Broadcast (RBC) communication.
 ///
@@ -468,12 +474,36 @@ impl AvidStore {
         }
     }
 
-    /// Inserts fingerprint/merkle proof  for a given root and sender ID
-    pub fn insert_fingerprint(&mut self, root: Vec<u8>, sender_id: usize, proof: Vec<u8>) {
+    /// Inserts fingerprint/merkle proof for a given root and sender ID. Unlike `insert_shard`,
+    /// this has no cross-session byte ledger — a hard per-call cap is enough, because (unlike a
+    /// shard, whose honest size depends on the dealt payload) a Merkle proof's honest size is
+    /// fixed by the committee size alone: `MerkleProof::try_from` (rs_merkle, `DirectHashesOrder`)
+    /// parses a flat concatenation of 32-byte hashes, one per tree layer, and this crate caps
+    /// committee size at 255 (`n_parties > 255` is rejected at node setup), so an honest proof
+    /// never exceeds 8 layers * 32 bytes. `MAX_FINGERPRINT_BYTES` leaves generous headroom while
+    /// still rejecting the attack this closes: `verify_merkle` ignores surplus proof bytes beyond
+    /// what the tree needs (confirmed against rs_merkle's own decoder), so without this cap a
+    /// proof could be padded to the full message-size limit and still verify, letting a single
+    /// Merkle-valid ECHO/READY retain unbounded bytes per (root, sender) with no accounting at all.
+    pub fn insert_fingerprint(
+        &mut self,
+        root: Vec<u8>,
+        sender_id: usize,
+        proof: Vec<u8>,
+    ) -> Result<(), ShardError> {
+        if proof.len() > MAX_FINGERPRINT_BYTES {
+            return Err(ShardError::Config(format!(
+                "fingerprint from {} exceeds maximum allowed size ({} > {})",
+                sender_id,
+                proof.len(),
+                MAX_FINGERPRINT_BYTES
+            )));
+        }
         self.fingerprint
             .entry(root)
             .or_default()
             .insert(sender_id, proof);
+        Ok(())
     }
     /// Returns the set of shards associated with a given Merkle root.
     pub fn get_shards_for_root(&self, root: &Vec<u8>) -> HashMap<usize, Vec<u8>> {
@@ -993,6 +1023,30 @@ mod tests {
         assert_eq!(inserted, 2, "only two 40-byte shards fit under a 100-byte cap");
         assert_eq!(ledger.lock().unwrap().sender_bytes(7), 80);
         assert!(ledger.lock().unwrap().global_bytes() <= global_cap);
+    }
+
+    /// An honest fingerprint (well within the hard cap) is accepted; a padded one (the
+    /// verify_merkle-bypass this closes: rs_merkle ignores surplus proof bytes, so padding past
+    /// what the tree needs still verifies) is rejected and stores nothing.
+    #[test]
+    fn insert_fingerprint_rejects_oversized_proof() {
+        let mut store = AvidStore::new();
+        let root = vec![1u8; 32];
+
+        // An honest proof for a realistic tree: well under the cap.
+        assert!(store
+            .insert_fingerprint(root.clone(), 1, vec![0u8; 8 * 32])
+            .is_ok());
+
+        // A padded proof exceeding MAX_FINGERPRINT_BYTES must be rejected and stored nowhere.
+        let oversized = vec![0u8; MAX_FINGERPRINT_BYTES + 1];
+        assert!(store
+            .insert_fingerprint(root.clone(), 2, oversized)
+            .is_err());
+        assert!(
+            !store.fingerprint.get(&root).unwrap().contains_key(&2),
+            "rejected fingerprint must not be stored"
+        );
     }
 
     /// Dropping a session (any teardown path) releases its charges back to the ledger, so a flood of
