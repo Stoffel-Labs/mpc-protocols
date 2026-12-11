@@ -109,8 +109,12 @@ use triple_gen::triple_generation::TripleGenNode;
 /// Maximum number of bytes accepted from a single network message before deserialization.
 /// Rejects payloads that would cause multi-gigabyte allocations via a crafted length prefix.
 const MAX_MESSAGE_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
-/// Minimum statistical security parameter
-pub const MIN_STATISTICAL_SECURITY: usize = 40;
+/// Minimum statistical security parameter.
+///
+/// 44, not 40: the Masked-Open Lemma's leakage budget is `Adv_PRF^(N) + N·2^-κ_eff` over
+/// N ≈ 137-233 masked opens per division, so κ=40 only delivers ~2^-31 — short of the
+/// intended <2^-32. κ=44 restores that margin.
+pub const MIN_STATISTICAL_SECURITY: usize = 44;
 
 fn preprocessing_trace_enabled() -> bool {
     std::env::var("HMPC_PREPROCESSING_TRACE")
@@ -363,11 +367,20 @@ where
     }
     /// Establishes this party's PRSS keys by running RISS **once**, then switches PRandInt to
     /// local derivation.
+    ///
+    /// Holds the PRSS setup lock across the whole RISS round-trip, not just the final install —
+    /// that's the RISS bootstrap gate: this node is cloned per concurrent task (inbound message
+    /// processing, each locally-initiated operation), and a second clone calling this
+    /// concurrently blocks on the lock instead of racing its own redundant RISS run. Once the
+    /// first finishes, every later caller's re-check under the same lock sees keys already
+    /// installed and returns immediately.
     pub async fn setup_prss_keys<N>(&mut self, network: Arc<N>) -> Result<(), HoneyBadgerError>
     where
         N: Network + Send + Sync + 'static,
     {
-        if self.preprocess.prand_int.has_prss_keys() {
+        let prss_lock = self.preprocess.prand_int.prss_lock_handle();
+        let mut guard = prss_lock.lock().await;
+        if guard.is_some() {
             info!("PRSS keys already installed");
             return Ok(());
         }
@@ -413,13 +426,13 @@ where
 
         let keys = PrssKeys::<F>::new(self.id, self.params.n_parties, self.params.threshold, &keys)
             .map_err(PRandIntError::from)?;
-        self.preprocess.prand_int.install_prss_keys(keys);
+        *guard = Some(keys);
         info!("PRSS key setup complete");
         Ok(())
     }
 
-    pub fn prss_keys_installed(&self) -> bool {
-        self.preprocess.prand_int.has_prss_keys()
+    pub async fn prss_keys_installed(&self) -> bool {
+        self.preprocess.prand_int.has_prss_keys().await
     }
 
     /// TruncPr opens `b + r` in the clear, so its privacy rests on one inequality
@@ -541,9 +554,8 @@ where
         let triples = len.beaver_triples;
         let random_shares = len.random_shr;
         let randbit = len.randbit;
-        let prandint = len.prandint;
         format!(
-            "material=(triples:{triples},random:{random_shares},randbit:{randbit},prandint:{prandint}) \
+            "material=(triples:{triples},random:{random_shares},randbit:{randbit}) \
              stores=(share_gen:{},dou_sha:{},ran_dou_sha:{},triple:{},triple_batch_recon:{},mul:{},rand_bit:{},rand_bit_mul_pub:{},zero_sha:{},prand_int:{},fpmul_mul:{},fpmul_trunc:{})",
             self.preprocess.share_gen.store_len().await,
             self.preprocess.dou_sha.store_len().await,
@@ -1945,15 +1957,22 @@ where
         }
         self.check_reveals(FpRevealOp::Mul, x.precision().k(), x.precision().f())?;
 
-        let (no_rand_bit, no_rand_int) = {
+        let no_rand_bit = {
             let store = self.preprocessing_material.lock().await;
-            (store.length().randbit, store.length().prandint)
+            store.length().randbit
         };
-        if no_rand_bit < x.precision().f() || no_rand_int == 0 {
+        if no_rand_bit < x.precision().f() {
             //Run preprocessing
             let mut rng = StdRng::from_rng(OsRng).unwrap();
             self.run_preprocessing(net.clone(), &mut rng).await?;
         }
+
+        let session_id = SessionId::new(
+            ProtocolType::FpMul,
+            SessionId::pack_slot(self.counters.fpmul_counter.get_next().await?, 0, 0),
+            self.params.instance_id,
+        );
+
         // Extract the preprocessing triple.
         let beaver_triples = self
             .preprocessing_material
@@ -1965,17 +1984,7 @@ where
             .lock()
             .await
             .take_randbit_shares(x.precision().f())?;
-        let r_int = self
-            .preprocessing_material
-            .lock()
-            .await
-            .take_prandint_shares(1)?;
-
-        let session_id = SessionId::new(
-            ProtocolType::FpMul,
-            SessionId::pack_slot(self.counters.fpmul_counter.get_next().await?, 0, 0),
-            self.params.instance_id,
-        );
+        let r_int = self.draw_prandint_shares(session_id, 1).await?;
 
         // Call the fpmul function
         self.type_ops
@@ -2012,37 +2021,33 @@ where
         self.check_reveals(FpRevealOp::DivConst, x.precision().k(), x.precision().f())?;
 
         // 2. Check preprocessing inventory --------------------------------
-        let (no_rand_bit, no_rand_int) = {
+        let no_rand_bit = {
             let store = self.preprocessing_material.lock().await;
-            (store.length().randbit, store.length().prandint)
+            store.length().randbit
         };
 
-        // Need f random bits and 1 random integer for truncation
-        if no_rand_bit < x.precision().f() || no_rand_int == 0 {
+        // Need f random bits for truncation
+        if no_rand_bit < x.precision().f() {
             // Run full preprocessing if insufficient
             let mut rng = StdRng::from_rng(OsRng).unwrap();
             self.run_preprocessing(net.clone(), &mut rng).await?;
         }
 
-        // 3. Pull preprocessing randomness --------------------------------
+        // 3. Prepare SessionId --------------------------------------------
+        let session_id = SessionId::new(
+            ProtocolType::FpDivConst,
+            SessionId::pack_slot(self.counters.fpdiv_const_counter.get_next().await?, 0, 0),
+            self.params.instance_id,
+        );
+
+        // 4. Pull preprocessing randomness --------------------------------
         let r_bits = self
             .preprocessing_material
             .lock()
             .await
             .take_randbit_shares(x.precision().f())?;
 
-        let r_int = self
-            .preprocessing_material
-            .lock()
-            .await
-            .take_prandint_shares(1)?;
-
-        // 4. Prepare SessionId --------------------------------------------
-        let session_id = SessionId::new(
-            ProtocolType::FpDivConst,
-            SessionId::pack_slot(self.counters.fpdiv_const_counter.get_next().await?, 0, 0),
-            self.params.instance_id,
-        );
+        let r_int = self.draw_prandint_shares(session_id, 1).await?;
 
         // 5. Call the division node ---------------------------------------
         self.type_ops
@@ -2080,34 +2085,42 @@ where
         // Top up if the pool is short. Sizing lives in `PreprocDemand` and is
         // applied by `run_preprocessing` from the declared workload
         // (`add_fpdiv_ops`); FpDiv needs two PreMulC bundles at pk = k-1.
-        let need = demand_for_fpdiv(k, f);
+        let need = demand_for_fpdiv(k, f).steady_state_floor();
         let pk = k - 1;
         let mut rng = StdRng::from_rng(OsRng).unwrap();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
-                || len.random_shr < need.random_shares
+            len.beaver_triples < need.beaver_triples
+                || len.random_shr < need.random_shr
                 || len.randbit < need.randbit
-                || len.prandint < need.prandint
                 || store.premulc_len(pk) < 2
         };
         if short {
             self.run_preprocessing(net.clone(), &mut rng).await?;
         }
 
-        let prep = {
-            let mut store = self.preprocessing_material.lock().await;
-            let bitdec_suf_mul_inv_prep = store.take_premulc_prep(pk)?;
-            let sufor_prep = store.take_premulc_prep(pk)?;
-            store.build_fpdiv_prep(k, f, bitdec_suf_mul_inv_prep, sufor_prep)?
-        };
-
         let session_id = SessionId::new(
             ProtocolType::FpDiv,
             SessionId::pack_slot(self.counters.fpdiv_counter.get_next().await?, 0, 0),
             self.params.instance_id,
         );
+
+        let mut local_prandint = self
+            .draw_prandint_shares(session_id, demand_for_fpdiv(k, f).prandint)
+            .await?;
+        let prep = {
+            let mut store = self.preprocessing_material.lock().await;
+            let bitdec_suf_mul_inv_prep = store.take_premulc_prep(pk)?;
+            let sufor_prep = store.take_premulc_prep(pk)?;
+            store.build_fpdiv_prep(
+                &mut local_prandint,
+                k,
+                f,
+                bitdec_suf_mul_inv_prep,
+                sufor_prep,
+            )?
+        };
 
         let (c, z) = self
             .type_ops
@@ -2474,10 +2487,11 @@ where
         // ------------------------
         // Step 0. Establish PRSS keys (once)
         // ------------------------
-        // Idempotent, and safe to run here rather than as a separate call by the application:
-        // every party reaches `run_preprocessing` together, so the setup's RISS session runs in
-        // lockstep — and RISS is loud if it does not.
-        if !self.preprocess.prand_int.has_prss_keys() {
+        // Idempotent and safe to call unconditionally -- `setup_prss_keys` re-checks under its
+        // own lock and admits exactly one RISS run across every concurrent clone of this node.
+        // The check here is just an optimization to skip the call (and the lock acquisition)
+        // in the common already-installed case.
+        if !self.preprocess.prand_int.has_prss_keys().await {
             let phase_start = Instant::now();
             self.setup_prss_keys(network.clone()).await?;
             trace_preprocessing_phase(self.id, "prss_setup", 1, phase_start);
@@ -2625,7 +2639,7 @@ where
                 self.preprocessing_material
                     .lock()
                     .await
-                    .add(Some(output), None, None, None);
+                    .add(Some(output), None, None);
             }
             trace_preprocessing_phase(self.id, "triples", total_triples_to_generate, phase_start);
         }
@@ -2646,14 +2660,6 @@ where
             .await?;
         trace_preprocessing_phase(self.id, "randbit", demand.randbit, phase_start);
         info!("RandBit share generation done");
-
-        // ------------------------
-        // Step 7. Generate Random Int
-        // ------------------------
-        let phase_start = Instant::now();
-        self.ensure_prandint_shares(demand.prandint).await?;
-        trace_preprocessing_phase(self.id, "prandint", demand.prandint, phase_start);
-        info!("PrandInt share generation done");
 
         // ------------------------
         // Step 8. Generate PreMulC preprocessing bundles
@@ -2723,13 +2729,12 @@ where
         // declared workload (`add_ltz_ops`) — nothing is computed or configured
         // here, so the online path stays a pure draw whenever the offline phase
         // was provisioned correctly.
-        let need = demand_for_ltz(k);
+        let need = demand_for_ltz(k).steady_state_floor();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
+            len.beaver_triples < need.beaver_triples
                 || len.randbit < need.randbit
-                || len.prandint < need.prandint
                 || store.premulc_len(pk) < 1
         };
         if short {
@@ -2737,17 +2742,20 @@ where
             self.run_preprocessing(net.clone(), &mut rng).await?;
         }
 
-        let prep = {
-            let mut store = self.preprocessing_material.lock().await;
-            let suf_mul_inv_prep = store.take_premulc_prep(pk)?;
-            store.build_premod2m_prep(m, suf_mul_inv_prep)?
-        };
-
         let session = SessionId::new(
             ProtocolType::LTZ,
             SessionId::pack_slot(self.counters.ltz_counter.get_next().await?, 0, 0),
             self.params.instance_id,
         );
+
+        let mut local_prandint = self
+            .draw_prandint_shares(session, demand_for_ltz(k).prandint)
+            .await?;
+        let prep = {
+            let mut store = self.preprocessing_material.lock().await;
+            let suf_mul_inv_prep = store.take_premulc_prep(pk)?;
+            store.build_premod2m_prep(&mut local_prandint, m, suf_mul_inv_prep)?
+        };
 
         Ok(self
             .type_ops
@@ -2777,13 +2785,12 @@ where
 
         // Top up if short — see the note in `ltz_on_share`. EQZ needs no PreMulC
         // bundle; its derived material is the ([r],[r^-1]) pairs KOrCS consumes.
-        let need = demand_for_eqz(k);
+        let need = demand_for_eqz(k).steady_state_floor();
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
+            len.beaver_triples < need.beaver_triples
                 || len.randbit < need.randbit
-                || len.prandint < need.prandint
                 || len.rand_inv_pairs < need.rand_inv_pairs
         };
         if short {
@@ -2791,13 +2798,22 @@ where
             self.run_preprocessing(net.clone(), &mut rng).await?;
         }
 
+        let session = SessionId::new(
+            ProtocolType::EQZ,
+            SessionId::pack_slot(self.counters.eqz_counter.get_next().await?, 0, 0),
+            self.params.instance_id,
+        );
+
+        let mut local_prandint = self
+            .draw_prandint_shares(session, demand_for_eqz(k).prandint)
+            .await?;
         let (eqz_prandm, kor_cl_prandm, kor_cs_prep) = {
             let mut store = self.preprocessing_material.lock().await;
             let rand_inv_pairs = store.take_rand_inv_pairs(m)?;
             let triples_round1 = store.take_beaver_triples(m.saturating_sub(1))?;
             let triples_round2 = store.take_beaver_triples(m)?;
-            let eqz_prandm = store.take_prandm_prep(k)?;
-            let kor_cl_prandm = store.take_prandm_prep(m)?;
+            let eqz_prandm = store.take_prandm_prep(&mut local_prandint, k)?;
+            let kor_cl_prandm = store.take_prandm_prep(&mut local_prandint, m)?;
             (
                 eqz_prandm,
                 kor_cl_prandm,
@@ -2808,12 +2824,6 @@ where
                 },
             )
         };
-
-        let session = SessionId::new(
-            ProtocolType::EQZ,
-            SessionId::pack_slot(self.counters.eqz_counter.get_next().await?, 0, 0),
-            self.params.instance_id,
-        );
 
         let result = self
             .type_ops
@@ -2961,7 +2971,7 @@ where
             self.preprocessing_material
                 .lock()
                 .await
-                .add(None, Some(output), None, None);
+                .add(None, Some(output), None);
         }
         Ok(())
     }
@@ -3249,53 +3259,33 @@ where
             self.preprocessing_material
                 .lock()
                 .await
-                .add(None, None, Some(result?), None);
+                .add(None, None, Some(result?));
         }
 
         Ok(())
     }
 
-    /// Tops the PRandInt mask pool up to the declared target, deriving locally from PRSS keys.
+    /// Draws `n` fresh PRandInt masks for one operation instance, namespaced to its own
+    /// `session_id` — not from a shared pool.
     ///
     /// No network: the keys were established once by [`Self::setup_prss_keys`], and every mask
-    /// after that is a local PRF evaluation. Masks are addressed by `prandint_cursor` — the total
-    /// number ever generated — rather than by current pool depth: depth shrinks as shares are
-    /// consumed, and deriving from it would eventually rewind the PRF position and hand out a
-    /// mask some earlier, already-opened operation already used. The cursor only advances, so a
-    /// position is never issued twice. Nor is it a per-invocation counter reset on retry — it is
-    /// driven purely by how much has been generated so far, which every honest party computes
-    /// identically; a counter that drifted between parties would silently yield shares of
-    /// different secrets, with no message exchange left to catch it.
-    async fn ensure_prandint_shares(&mut self, target: usize) -> Result<(), HoneyBadgerError> {
-        let no_shares = {
-            let store = self.preprocessing_material.lock().await;
-            store.length().prandint
-        };
-
-        if no_shares >= target {
-            info!("There are enough PRandInt shares");
-            return Ok(());
-        }
-
-        let missing = target.saturating_sub(no_shares);
-        info!("PRandInt share generation");
-
+    /// after that is a local PRF evaluation. `session_id` must be the operation's own session id
+    /// (the one it uses to route its network messages): the KDF mixes `calling_protocol` and
+    /// `exec_id` into its context, so two different operations never share a keystream even
+    /// though both start drawing at position 0. This is what gives each operation's masks
+    /// cross-node agreement without a shared, arrival-order-dependent cursor — which operation a
+    /// node happens to service first no longer affects which secret a mask resolves to.
+    async fn draw_prandint_shares(
+        &self,
+        session_id: SessionId,
+        n: usize,
+    ) -> Result<Vec<RobustShare<F>>, HoneyBadgerError> {
         let bits = self.params.mask_bits();
-        let cursor = {
-            let store = self.preprocessing_material.lock().await;
-            store.prandint_cursor()
-        };
-        let output = self.preprocess.prand_int.generate_prss_at(
-            self.params.instance_id,
-            cursor,
-            missing,
-            bits,
-        )?;
-        self.preprocessing_material
-            .lock()
-            .await
-            .add(None, None, None, Some(output));
-        Ok(())
+        Ok(self
+            .preprocess
+            .prand_int
+            .generate_prss_at(session_id, 0, n, bits)
+            .await?)
     }
 
     /// Ensure the `rand_inv_pairs` pool has `target` ([r], [r^-1]) pairs ready,
@@ -3390,23 +3380,6 @@ where
         Ok(())
     }
 
-    /// Retires every PreMulC offline store in `sessions`, warning (not
-    /// failing) on the ones already gone. Used on the error paths of
-    /// `ensure_premulc_shares_at` so a mid-batch failure doesn't leave the
-    /// other sessions' pending outputs alive until TTL eviction.
-    async fn clear_premulc_sessions(&self, sessions: &[SessionId]) {
-        for premulc_session in sessions {
-            if let Err(e) = self
-                .preprocess
-                .premulc_offline
-                .clear_store(*premulc_session)
-                .await
-            {
-                warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
-            }
-        }
-    }
-
     /// Tops the pool up to `target` PreMulC bundles sized at exactly `pk`.
     async fn ensure_premulc_shares_at<N>(
         &mut self,
@@ -3447,7 +3420,13 @@ where
             .await
             .take_zero_shares(total)?;
 
-        let mut premulc_sessions = Vec::with_capacity(missing);
+        // One bundle at a time: generate_preprocessing already awaits its
+        // MulPub/Multiply sub-protocols before returning, so issuing every
+        // session up front buys no overlap — it only accumulates live
+        // sessions in PreMulCOfflineNode's prep store, whose admission quota
+        // (MAX_PRE_MULC_PREP_SESSIONS / n per initiator) a large declared
+        // demand then trips. Retiring each session before opening the next
+        // keeps any requested bundle count within the cap.
         for _ in 0..missing {
             let r: Vec<_> = r_pool.drain(0..pk).collect();
             let s: Vec<_> = s_pool.drain(0..pk).collect();
@@ -3475,17 +3454,17 @@ where
                     self.params.timeout,
                 )
                 .await;
-            premulc_sessions.push(premulc_session);
-            if let Err(e) = gen_result {
-                // Clear every session started so far, not just the failing
-                // one — the earlier outputs are pending collection below and
-                // would otherwise sit in the store until TTL eviction.
-                self.clear_premulc_sessions(&premulc_sessions).await;
-                return Err(e.into());
+            if gen_result.is_err() {
+                if let Err(e) = self
+                    .preprocess
+                    .premulc_offline
+                    .clear_store(premulc_session)
+                    .await
+                {
+                    warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
+                }
             }
-        }
-        let mut pending = premulc_sessions.into_iter();
-        while let Some(premulc_session) = pending.next() {
+            gen_result?;
             let result = self
                 .preprocess
                 .premulc_offline
@@ -3499,27 +3478,12 @@ where
             {
                 warn!("PreMulC preprocessing: failed to clear store for session {premulc_session:?}: {e:?}");
             }
-            // Same rule as the generation loop: a failure here must clear the
-            // sessions not yet drained before propagating.
-            let (w, z, r_out) = match result {
-                Ok(out) => out,
-                Err(e) => {
-                    self.clear_premulc_sessions(pending.as_slice()).await;
-                    return Err(e.into());
-                }
-            };
-            let triples = match self
+            let (w, z, r_out) = result?;
+            let triples = self
                 .preprocessing_material
                 .lock()
                 .await
-                .take_beaver_triples(pk)
-            {
-                Ok(t) => t,
-                Err(e) => {
-                    self.clear_premulc_sessions(pending.as_slice()).await;
-                    return Err(e);
-                }
-            };
+                .take_beaver_triples(pk)?;
             self.preprocessing_material
                 .lock()
                 .await

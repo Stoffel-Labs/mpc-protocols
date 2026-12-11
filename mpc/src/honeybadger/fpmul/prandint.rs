@@ -1,6 +1,7 @@
 use crate::common::wire_format;
 use crate::{
     common::{
+        rbc::RbcError,
         session_store::{Admission, SessionStore},
         share::ShareError,
         ProtocolSessionId, RBC,
@@ -43,7 +44,14 @@ pub struct PRandIntNode<G: PrimeField, R: RBC> {
     pub store: Arc<Mutex<SessionStore<SessionId, (usize, Instant, Arc<Mutex<PRandIntStore<G>>>)>>>,
     /// PRSS key material. When present, `generate_prss` derives masks locally and the whole RISS
     /// message path below goes unused. Absent until a key setup has run.
-    prss: Option<PrssKeys<G>>,
+    ///
+    /// `Arc<Mutex<_>>`, not a plain field: the node is cloned per concurrent task (one for
+    /// inbound message processing, one per locally-initiated operation), and setup must be
+    /// admitted exactly once across every clone. `HoneyBadgerMPCNode::setup_prss_keys` holds
+    /// this lock for the whole RISS round-trip, so a second clone's call blocks until the first
+    /// finishes and then observes keys already installed, instead of racing its own redundant —
+    /// and possibly divergent, since RISS folds fresh randomness each run — setup.
+    prss: Arc<Mutex<Option<PrssKeys<G>>>>,
     /// Rank of each unqualified set in `all_tsets(n, t)`, built once at construction.
     /// `Arc` because the node is cloned per message task; the map itself is immutable.
     tset_ranks: Arc<HashMap<Vec<usize>, usize>>,
@@ -83,7 +91,7 @@ where
             n,
             t,
             store: Arc::new(Mutex::new(SessionStore::with_default_cap())),
-            prss: None,
+            prss: Arc::new(Mutex::new(None)),
             rbc,
             rbc_output: Arc::new(Mutex::new(rbc_receiver)),
             tset_ranks: Arc::new(tset_ranks),
@@ -91,12 +99,23 @@ where
     }
 
     /// Installs PRSS key material, switching mask generation from RISS to local derivation.
-    pub fn install_prss_keys(&mut self, keys: PrssKeys<G>) {
-        self.prss = Some(keys);
+    pub async fn install_prss_keys(&self, keys: PrssKeys<G>) {
+        *self.prss.lock().await = Some(keys);
     }
 
-    pub fn has_prss_keys(&self) -> bool {
-        self.prss.is_some()
+    pub async fn has_prss_keys(&self) -> bool {
+        self.prss.lock().await.is_some()
+    }
+
+    /// A clone of the PRSS setup lock, independent of this node's own borrow.
+    ///
+    /// `HoneyBadgerMPCNode::setup_prss_keys` locks this and holds the guard across the entire
+    /// RISS round-trip (not just the final install) — that's what makes setup admission atomic
+    /// across clones. Returning an owned `Arc` rather than a guard lets the caller run `&mut
+    /// self`-requiring steps (`generate_riss` and friends) on the rest of this node in between,
+    /// without a borrow conflict against the guard.
+    pub fn prss_lock_handle(&self) -> Arc<Mutex<Option<PrssKeys<G>>>> {
+        self.prss.clone()
     }
 
     /// Position of `tset` in `all_tsets(n, t)`. Rejects anything that is not a real unqualified
@@ -117,36 +136,33 @@ where
         (G::MODULUS_BIT_SIZE as usize).saturating_sub(headroom)
     }
 
-    /// Derives the mask shares at absolute positions `start .. start + count`. No network, no
-    /// session state.
+    /// Derives the mask shares at positions `start .. start + count` of the keystream namespaced
+    /// to `session_id`. No network, no pool, no shared cursor.
     ///
-    /// `start` must be the total count of masks ever generated so far (a monotonic cursor), *not*
-    /// current pool depth — depth shrinks as masks are consumed, and deriving from it would
-    /// eventually rewind the PRF position and reissue a mask some earlier, already-opened
-    /// operation already used. Masks are addressed by position rather than by a per-invocation
-    /// counter precisely so that restarts and retries cannot silently repoint the derivation:
-    /// with a local counter in the PRF input, two parties out of step by one produce shares of
-    /// entirely different secrets and no message exchange remains to notice.
+    /// `session_id` must be the *consuming operation's own* session id (the same one it uses to
+    /// route its network messages) — not a shared placeholder. The KDF mixes `calling_protocol`
+    /// and `exec_id` into its context (see `prss::context_bytes`), so two different operations
+    /// never share a keystream even though each starts addressing its own at `start = 0`. This is
+    /// what removes the cross-node ordering dependency a shared global cursor used to carry: which
+    /// operation a given node happens to service first no longer affects which secret a mask
+    /// resolves to, because the operation's own identity — not arrival order — selects the stream.
     ///
-    /// Parties must still agree on `bits` and on the cursor position they are filling.
-    pub fn generate_prss_at(
+    /// Parties performing the *same* logical operation must still agree on `session_id`, `start`,
+    /// `count` and `bits` — a mismatch on any of them yields shares of a different secret with no
+    /// message exchange left to catch it.
+    pub async fn generate_prss_at(
         &self,
-        instance_id: u32,
+        session_id: SessionId,
         start: usize,
         count: usize,
         bits: usize,
     ) -> Result<Vec<RobustShare<G>>, PRandIntError> {
-        let keys = self.prss.as_ref().ok_or(PRandIntError::NoPrssKeys)?;
         if bits > self.max_mask_bits() {
             return Err(PRandIntError::SurpassedFieldCapacity);
         }
 
-        let session_id = SessionId::new(
-            ProtocolType::PRandInt,
-            SessionId::pack_slot(0, 0, 0),
-            instance_id,
-        );
-
+        let guard = self.prss.lock().await;
+        let keys = guard.as_ref().ok_or(PRandIntError::NoPrssKeys)?;
         Ok(keys.shares_at(session_id, start, count, bits)?)
     }
 
@@ -211,7 +227,16 @@ where
                 }
             };
 
-            let output = self.rbc.get_store(id).await?;
+            let output = match self.rbc.get_store(id).await {
+                Ok(o) => o,
+                // Stale completion for a session already drained and retired — not an error.
+                Err(RbcError::Internal(m)) if m.contains("does not exist") => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // `output` is an owned copy and this drain is the session's only consumer (the parked
+            // RISS replay below re-processes buffered direct messages, never the RBC store): retire
+            // the completed RBC session now instead of letting it squat until the TTL.
+            self.rbc.clear_session(id).await;
             let msg: PRandIntCommitMessage =
                 wire_format::deserialize_limited(&output, MAX_MESSAGE_SIZE)?;
 

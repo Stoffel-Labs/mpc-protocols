@@ -1,8 +1,10 @@
+use crate::common::rbc::RbcError;
 use crate::common::wire_format;
 use crate::common::{ProtocolSessionId, SecretSharingScheme, RBC};
 use crate::honeybadger::input::InputError;
 use crate::honeybadger::input::InputMessage;
 use crate::honeybadger::robust_interpolate::robust_interpolate::RobustShare;
+use crate::honeybadger::robust_interpolate::InterpolateError;
 use crate::honeybadger::{ProtocolType, SessionId, WrappedMessage, MAX_MESSAGE_SIZE};
 use ark_ff::FftField;
 use ark_serialize::CanonicalSerialize;
@@ -157,6 +159,8 @@ impl<F: FftField, R: RBC<Id = SessionId>> InputServer<F, R> {
 
             let output = match self.rbc.get_store(id).await {
                 Ok(output) => output,
+                // Stale completion for a session already drained and retired — not an error.
+                Err(RbcError::Internal(m)) if m.contains("does not exist") => continue,
                 Err(e) => {
                     self.rbc.clear_session(id).await;
                     return Err(e.into());
@@ -513,7 +517,18 @@ impl<F: FftField, R: RBC<Id = SessionId>> InputClient<F, R> {
                 }
             }
             for recon in r_shares {
-                let secret = RobustShare::recover_secret(&recon, self.n, self.t)?;
+                let secret = match RobustShare::recover_secret(&recon, self.n, self.t) {
+                    Ok(secret) => secret,
+                    // OEC needs degree+t+2 shares before it can correct even one error, so a bad
+                    // share makes this fail routinely at the quorum. Leave the input unresolved
+                    // so the next arriving share retries, rather than failing on what may be an
+                    // honest sender's message. Mirrors OutputClient::output_handler's identical
+                    // quorum guard.
+                    Err(InterpolateError::DecodingError(_)) if d.received_shares.len() < self.n => {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 masks.push(secret.1);
             }
 
@@ -585,7 +600,7 @@ pub mod tests {
         honeybadger::{robust_interpolate::robust_interpolate::RobustShare, WrappedMessage},
     };
     use ark_bls12_381::Fr;
-    use ark_std::test_rng;
+    use ark_std::{test_rng, UniformRand};
     use stoffelmpc_network::fake_network::{
         FakeInnerNetwork, FakeNetwork, FakeNetworkConfig, SenderId,
     };
@@ -610,6 +625,71 @@ pub mod tests {
 
         rx
     }
+    /// `2t+1` nodes send random shares to the client, which reconstructs the random value and
+    /// broadcasts the masked input. Some node, which is not one of the `2t+1` has not sent its
+    /// A bad share at the exact 2t+1 reconstruction quorum must not fail the honest message that
+    /// completes it — OEC needs degree+t+2 shares before it can correct even one error, so
+    /// reconstruction at the bare quorum routinely hits `DecodingError` whenever one of the held
+    /// shares is corrupted. Mirrors `OutputClient`'s `output_survives_bad_share_at_quorum`, which
+    /// already has this exact guard; this one was missing it.
+    #[tokio::test]
+    async fn input_client_survives_bad_share_at_quorum() {
+        let (n, t) = (5, 1);
+        let mut rng = test_rng();
+
+        let config = FakeNetworkConfig::new(500);
+        let (net, _receivers, _client_recv_map) = FakeInnerNetwork::new(n, Some(vec![7]), config);
+        let client_network: Arc<FakeNetwork> = Arc::new(FakeNetwork::new_client(7, net.clone()));
+
+        let mut client =
+            InputClient::<Fr, Avid<SessionId>>::new(7, n, t, 0, vec![Fr::from(10u64)]).unwrap();
+
+        let rand_secret = Fr::rand(&mut rng);
+        let shares_vec = RobustShare::compute_shares(rand_secret, n, t, None, &mut rng).unwrap();
+
+        let msg_from = |share: RobustShare<Fr>, from: usize| {
+            let mut payload = Vec::new();
+            vec![share].serialize_compressed(&mut payload).unwrap();
+            crate::honeybadger::input::InputMessage::new(from, 0, payload)
+        };
+
+        // Party 1 is Byzantine: right id, corrupted value.
+        let mut bad = shares_vec[1].clone();
+        bad.share[0] += Fr::from(1u64);
+
+        client
+            .process(
+                0,
+                msg_from(shares_vec[0].clone(), 0),
+                client_network.clone(),
+            )
+            .await
+            .unwrap();
+        client
+            .process(1, msg_from(bad, 1), client_network.clone())
+            .await
+            .expect("bad share at the quorum must not fail the client's reconstruction");
+        client
+            .process(
+                2,
+                msg_from(shares_vec[2].clone(), 2),
+                client_network.clone(),
+            )
+            .await
+            .expect("bad share at the quorum must not fail the client's reconstruction");
+
+        // The 4th share gives OEC the degree+t+2 points it needs to correct the bad one, and the
+        // masked-input broadcast should now go out without error.
+        client
+            .process(
+                3,
+                msg_from(shares_vec[3].clone(), 3),
+                client_network.clone(),
+            )
+            .await
+            .expect("the 4th share must let reconstruction and broadcast succeed");
+    }
+
     /// `2t+1` nodes send random shares to the client, which reconstructs the random value and
     /// broadcasts the masked input. Some node, which is not one of the `2t+1` has not sent its
     /// random share and receives the masked input before even having called `InputServer::init`.

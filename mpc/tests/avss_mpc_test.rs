@@ -11,11 +11,17 @@ use ark_std::{
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use stoffelcrypto::{
-    avss_mpc::{triple_gen::BeaverTriple, AvssMPCNode, AvssMPCNodeOpts, AvssSessionId},
+    avss_mpc::{
+        triple_gen::BeaverTriple, AvssMPCNode, AvssMPCNodeOpts, AvssSessionId, AvssWrappedMessage,
+        ProtocolType,
+    },
     common::{
-        rbc::rbc::Avid,
+        rbc::{
+            rbc::Avid,
+            rbc_store::{GenericMsgType, Msg, MsgTypeAvid},
+        },
         share::{avss::verify_feldman, feldman::FeldmanShamirShare},
-        MPCProtocol, PreprocessingMPCProtocol, SecretSharingScheme, RBC,
+        MPCProtocol, PreprocessingMPCProtocol, ProtocolSessionId, SecretSharingScheme, RBC,
     },
 };
 use stoffelmpc_network::fake_network::{FakeNetwork, SenderId};
@@ -712,5 +718,78 @@ async fn mul_e2e_with_preprocessing() {
         let expected = x_values[i] * y_values[i];
 
         assert_eq!(z_rec, expected, "multiplication mismatch at index {}", i);
+    }
+}
+
+// A TripleCheck RBC message is routed straight to `triple_gen.rbc.process` with no local
+// execution-authorization check — the receiving node admits it even if it has no corresponding
+// `gen_triple` call running (or ever will). Bracha/Avid's own `MAX_PAYLOAD_SIZE` (10 MiB) is
+// shared by every RBC-backed protocol and isn't sized for this one, so an attacker's unsolicited
+// broadcast could otherwise retain far more than TripleCheck ever legitimately needs. This test
+// proves the dispatcher-level size cap actually fires before the message reaches the RBC layer,
+// and that it does not fire on a payload a real `gen_triple` round would produce.
+#[tokio::test]
+async fn triple_check_oversized_payload_is_rejected_before_reaching_rbc() {
+    setup_tracing();
+    let n_parties = 4;
+    let t = 1;
+    let (network, _receivers, _, _) = test_setup(n_parties, vec![]);
+
+    let nodes = create_avss_mpc_nodes::<
+        Fr,
+        Avid<AvssSessionId>,
+        FeldmanShamirShare<Fr, G>,
+        FakeNetwork,
+        G,
+    >(n_parties, t, 1, 0, 222, Duration::from_secs(30));
+
+    let mut node = nodes[0].clone();
+    let net = network[0].clone();
+    let sender_id = 0usize;
+    let session_id = AvssSessionId::new(
+        ProtocolType::TripleCheck,
+        AvssSessionId::pack_slot(0, sender_id as u8, 0),
+        222,
+    );
+
+    // Just over the dispatcher's cap (4 MiB), comfortably under the wire-level
+    // `MAX_MESSAGE_SIZE` (10 MiB) so it still deserializes into an `AvssWrappedMessage`.
+    let oversized_payload = vec![0u8; 4 * 1024 * 1024 + 1];
+    let oversized_msg = Msg::new(
+        sender_id,
+        session_id,
+        0,
+        oversized_payload,
+        vec![],
+        GenericMsgType::Avid(MsgTypeAvid::Echo),
+    );
+    let raw = AvssWrappedMessage::rbc_wrap(oversized_msg).unwrap();
+    let err = node
+        .process(sender_id, raw, net.clone())
+        .await
+        .expect_err("oversized TripleCheck payload must be rejected");
+    assert!(
+        format!("{err:?}").contains("exceeds the maximum"),
+        "unexpected error for oversized payload: {err:?}"
+    );
+
+    // A payload far larger than any real `gen_triple` round produces at n=4 (a few hundred
+    // bytes) but comfortably under the cap must not be rejected by the new check — if it errors
+    // at all, it must be for a different reason (e.g. Avid having no matching session yet).
+    let legitimate_payload = vec![0u8; 4096];
+    let legitimate_msg = Msg::new(
+        sender_id,
+        session_id,
+        0,
+        legitimate_payload,
+        vec![],
+        GenericMsgType::Avid(MsgTypeAvid::Echo),
+    );
+    let raw = AvssWrappedMessage::rbc_wrap(legitimate_msg).unwrap();
+    if let Err(err) = node.process(sender_id, raw, net).await {
+        assert!(
+            !format!("{err:?}").contains("exceeds the maximum"),
+            "size cap must not fire on a legitimately-sized payload: {err:?}"
+        );
     }
 }

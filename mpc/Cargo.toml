@@ -161,3 +161,7 @@ harness = false
 [[bench]]
 name = "hmpc_batchrecon_ab_bench"
 harness = false
+
+[[bench]]
+name = "hmpc_comparison_bench"
+harness = false

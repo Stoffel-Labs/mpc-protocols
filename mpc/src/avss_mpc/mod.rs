@@ -49,6 +49,8 @@ const MAX_AVSS_BATCH_SIZE: usize = 128;
 // dealings would be silently rejected as malformed — so catch the drift at compile time.
 const _: () = assert!(MAX_AVSS_BATCH_SIZE <= crate::common::share::avss::MAX_DEAL_BATCH);
 
+const MAX_TRIPLE_CHECK_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
 pub mod input;
 pub mod mul;
 pub mod output;
@@ -497,12 +499,17 @@ where
                     && rbc_msg.session_id.calling_protocol() == Some(ProtocolType::Input)
                     && rbc_msg.session_id.exec_id() == 0
                     && rbc_msg.session_id.round_id() == 0;
+                if sender_id >= self.params.n_parties && !is_client_input_broadcast {
+                    warn!(
+                        "Rejecting RBC message: sender {} is not a consensus party id for protocol {:?}",
+                        sender_id,
+                        rbc_msg.session_id.calling_protocol()
+                    );
+                    return Err(AvssMPCError::InvalidPartyId);
+                }
                 if rbc_msg.msg_type.is_dealer_message() {
-                    // Only the Input protocol accepts a client as dealer. Every other
-                    // dealer-message protocol (Avss/Triple/Mul/TripleCheck) is reserved for
-                    // consensus parties, so an id in the client range must be rejected here —
-                    // downstream layers (Avid's RBC, the AVSS agreement cache) trust this dealer
-                    // id without re-validating its range.
+                    // Only the Input protocol accepts a client as dealer; the membership gate
+                    // above already rejected every other sender outside the committee.
                     if is_client_input_broadcast {
                         if sender_id < self.params.n_parties {
                             warn!(
@@ -518,13 +525,6 @@ where
                             );
                             return Err(AvssMPCError::InvalidPartyId);
                         }
-                    } else if sender_id >= self.params.n_parties {
-                        warn!(
-                            "Rejecting dealer message: sender {} is not a consensus party id for protocol {:?}",
-                            sender_id,
-                            rbc_msg.session_id.calling_protocol()
-                        );
-                        return Err(AvssMPCError::InvalidPartyId);
                     }
                     let expected_dealer = rbc_msg.session_id.sub_id() as usize;
                     if rbc_msg.sender_id != expected_dealer {
@@ -555,6 +555,18 @@ where
                         self.triple_gen.avss.drain_rbc_output(net).await?;
                     }
                     Some(ProtocolType::TripleCheck) => {
+                        if rbc_msg.payload.len() > MAX_TRIPLE_CHECK_PAYLOAD_BYTES {
+                            warn!(
+                                "Rejecting TripleCheck message: payload of {} bytes exceeds the maximum of {}",
+                                rbc_msg.payload.len(),
+                                MAX_TRIPLE_CHECK_PAYLOAD_BYTES
+                            );
+                            return Err(AvssMPCError::RbcError(RbcError::Internal(format!(
+                                "TripleCheck payload of {} bytes exceeds the maximum of {}",
+                                rbc_msg.payload.len(),
+                                MAX_TRIPLE_CHECK_PAYLOAD_BYTES
+                            ))));
+                        }
                         self.triple_gen.rbc.process(rbc_msg, net).await?;
                     }
                     Some(ProtocolType::Mul) => {

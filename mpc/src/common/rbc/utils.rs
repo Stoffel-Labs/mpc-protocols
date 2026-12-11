@@ -192,6 +192,16 @@ pub fn verify_merkle(
     if proof.len() < 32 {
         return Err(ShardError::Merkle("Invalid fingerprint length".to_string()));
     }
+    // Reject an oversized proof before any session state is touched: rs_merkle's proof
+    // verification consumes only as many hashes as the tree depth requires and never checks
+    // that the remainder is empty, so a proof padded with surplus bytes still verifies. Catching
+    // that here — before the caller ever reaches insert_shard/insert_fingerprint — means a
+    // rejected message can never leave a partially-applied mutation behind.
+    if proof.len() - 32 > MAX_FINGERPRINT_BYTES {
+        return Err(ShardError::Merkle(
+            "Fingerprint exceeds maximum allowed size".to_string(),
+        ));
+    }
     let root: [u8; 32] = proof[0..32]
         .try_into()
         .map_err(|_| ShardError::Merkle("Failed to extract Merkle root".to_string()))?;
@@ -313,6 +323,50 @@ mod tests {
 
             assert!(verified, "Merkle proof for shard {} failed", i);
         }
+    }
+
+    /// rs_merkle's proof verification consumes only as many hashes as the tree depth requires
+    /// and never checks that the remainder is empty, so a genuinely valid proof padded with
+    /// surplus bytes still verifies (confirmed here, not assumed) — which is exactly why the
+    /// size cap must live in verify_merkle itself, before any caller can reach session state:
+    /// a cap anywhere downstream of here would reject the message only after a partial mutation
+    /// (e.g. an empty-payload insert_shard call, charged nothing by the byte ledger) had already
+    /// happened, leaving an orphaned entry with no corresponding fingerprint.
+    #[test]
+    fn verify_merkle_rejects_a_padded_but_otherwise_valid_proof() {
+        let payload = b"Merkle tree test!".to_vec();
+        let shards = encode_rs(payload, 4, 2).expect("Encoding should succeed");
+        let tree = gen_merkletree(&shards);
+        let proofs_map =
+            generate_merkle_proofs_map(&shards).expect("Proof generation should succeed");
+
+        let mut proof_with_root = vec![];
+        proof_with_root.extend_from_slice(&tree.root().unwrap());
+        proof_with_root.extend_from_slice(&proofs_map[&0]);
+        assert!(
+            proof_with_root.len() - 32 <= MAX_FINGERPRINT_BYTES,
+            "sanity: the genuine proof must be well under the cap"
+        );
+
+        // Pad with surplus bytes past what this tree's depth needs, but stay within the cap and
+        // a valid proof: the real hashes rs_merkle actually consumes are untouched, only
+        // trailing garbage is added. This confirms the premise of the attack on its own terms —
+        // rs_merkle accepts the padding — independent of the cap this fix adds.
+        let mut padded_within_cap = proof_with_root.clone();
+        padded_within_cap.extend(vec![0u8; 64]);
+        assert!(
+            verify_merkle(0, shards.len(), padded_within_cap, shards[0].clone()).unwrap(),
+            "rs_merkle must still accept a padded-but-within-cap proof (confirms the premise)"
+        );
+
+        // Padding past MAX_FINGERPRINT_BYTES must now be rejected outright, before any caller can
+        // reach get_or_create_store/insert_shard/insert_fingerprint.
+        let mut padded_over_cap = proof_with_root;
+        padded_over_cap.extend(vec![0u8; MAX_FINGERPRINT_BYTES + 1]);
+        assert!(
+            verify_merkle(0, shards.len(), padded_over_cap, shards[0].clone()).is_err(),
+            "an oversized proof must be rejected before any session state is touched"
+        );
     }
 
     #[test]
