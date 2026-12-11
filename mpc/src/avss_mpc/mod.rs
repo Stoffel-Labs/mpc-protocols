@@ -49,6 +49,8 @@ const MAX_AVSS_BATCH_SIZE: usize = 128;
 // dealings would be silently rejected as malformed — so catch the drift at compile time.
 const _: () = assert!(MAX_AVSS_BATCH_SIZE <= crate::common::share::avss::MAX_DEAL_BATCH);
 
+const MAX_TRIPLE_CHECK_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
 pub mod input;
 pub mod mul;
 pub mod output;
@@ -553,6 +555,18 @@ where
                         self.triple_gen.avss.drain_rbc_output(net).await?;
                     }
                     Some(ProtocolType::TripleCheck) => {
+                        if rbc_msg.payload.len() > MAX_TRIPLE_CHECK_PAYLOAD_BYTES {
+                            warn!(
+                                "Rejecting TripleCheck message: payload of {} bytes exceeds the maximum of {}",
+                                rbc_msg.payload.len(),
+                                MAX_TRIPLE_CHECK_PAYLOAD_BYTES
+                            );
+                            return Err(AvssMPCError::RbcError(RbcError::Internal(format!(
+                                "TripleCheck payload of {} bytes exceeds the maximum of {}",
+                                rbc_msg.payload.len(),
+                                MAX_TRIPLE_CHECK_PAYLOAD_BYTES
+                            ))));
+                        }
                         self.triple_gen.rbc.process(rbc_msg, net).await?;
                     }
                     Some(ProtocolType::Mul) => {
