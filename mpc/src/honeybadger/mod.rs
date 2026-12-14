@@ -2086,8 +2086,7 @@ where
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
-                || len.random_shr < need.random_shares
+            len.beaver_triples < need.triples - 2 * (2 * pk - 1)
                 || len.randbit < need.randbit
                 || len.prandint < need.prandint
                 || store.premulc_len(pk) < 2
@@ -2727,7 +2726,7 @@ where
         let short = {
             let store = self.preprocessing_material.lock().await;
             let len = store.length();
-            len.beaver_triples < need.triples
+            len.beaver_triples < need.triples - (2 * pk - 1)
                 || len.randbit < need.randbit
                 || len.prandint < need.prandint
                 || store.premulc_len(pk) < 1
