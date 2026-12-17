@@ -1,12 +1,13 @@
 /// This file contains the more common secret sharing protocols used in MPC.
 /// You can reuse them for the MPC protocols that you aim to implement.
 ///
-use crate::common::{lagrange_interpolate, share::ShareError, SecretSharingScheme, ShamirShare};
-use ark_ff::FftField;
-use ark_poly::{
-    univariate::DensePolynomial, DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain,
-    Polynomial,
+use crate::common::{
+    lagrange_interpolate,
+    share::{sharing_polynomial, ShareError},
+    SecretSharingScheme, ShamirShare,
 };
+use ark_ff::FftField;
+use ark_poly::{EvaluationDomain, GeneralEvaluationDomain, Polynomial};
 use ark_std::rand::Rng;
 use std::{collections::HashSet, marker::PhantomData};
 
@@ -70,8 +71,7 @@ impl<F: FftField> SecretSharingScheme<F> for Shamirshare<F> {
         }
 
         // Generate the random polynomial of degree `degree` with `secret` as constant term
-        let mut poly = DensePolynomial::rand(degree, rng);
-        poly[0] = secret;
+        let poly = sharing_polynomial(secret, degree, rng);
 
         // Evaluate the polynomial at each `id`
         let shares = id_list
@@ -178,8 +178,7 @@ impl<F: FftField> SecretSharingScheme<F> for NonRobustShare<F> {
         let domain =
             GeneralEvaluationDomain::<F>::new(n).ok_or_else(|| ShareError::NoSuitableDomain(n))?;
 
-        let mut poly = DensePolynomial::<F>::rand(degree, rng);
-        poly[0] = secret;
+        let poly = sharing_polynomial(secret, degree, rng);
 
         // Evaluate the polynomial over the domain
         let evals = domain.fft(&poly);

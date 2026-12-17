@@ -15,6 +15,8 @@ pub mod acss;
 pub mod math;
 pub mod types;
 pub mod utils;
+/// The traits formally verified code is written against, and their arkworks implementation.
+pub(crate) mod verified;
 pub mod wire_format;
 
 use crate::common::{

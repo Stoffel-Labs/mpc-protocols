@@ -4,7 +4,8 @@ pub mod shamir;
 use std::ops::{Add, Mul};
 
 use ark_ff::{batch_inversion, FftField};
-use ark_poly::EvaluationDomain;
+use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, EvaluationDomain};
+use ark_std::rand::Rng;
 use thiserror::Error;
 
 use super::ShamirShare;
@@ -24,6 +25,26 @@ pub enum ShareError {
     /// No suitable FFT evaluation domain could be found.
     #[error("No suitable FFT evaluation domain found for n={0}")]
     NoSuitableDomain(usize),
+}
+
+/// Polynomial for a degree-`degree` Shamir sharing of `secret`: constant term `secret`, every
+/// other coefficient uniform over `F`.
+///
+/// The top coefficients can come out zero, so the result, normalized like every arkworks
+/// polynomial (no trailing zero coefficient), can hold fewer than `degree + 1` coefficients.
+/// A caller that needs exactly `degree + 1` pads with zeros.
+///
+/// `DensePolynomial::rand` must not be used for this: it never returns a zero leading
+/// coefficient, which lets `degree` colluding parties rule out one candidate secret.
+pub fn sharing_polynomial<F: FftField, R: Rng + ?Sized>(
+    secret: F,
+    degree: usize,
+    rng: &mut R,
+) -> DensePolynomial<F> {
+    let mut coeffs = Vec::with_capacity(degree + 1);
+    coeffs.push(secret);
+    coeffs.extend((0..degree).map(|_| F::rand(rng)));
+    DensePolynomial::from_coefficients_vec(coeffs)
 }
 
 /// Creates a Vandermonde matrix `V` of size `n x (t+1)`.
@@ -79,8 +100,9 @@ pub fn make_vandermonde<F: FftField>(n: usize, t: usize) -> Result<Vec<Vec<F>>, 
 /// interpolate a degree-<n polynomial through one set of `n` points (`delta`) and
 /// evaluate it at a second, *disjoint* set of `n` points (`gamma`). Lemma 1 of that paper
 /// proves this is hyperinvertible for *any* choice of `2n` pairwise-distinct field
-/// elements — the proof only uses that no `delta` ever equals any `gamma`, nothing about
-/// how either set is otherwise structured. That's the whole reason this is safe where the
+/// elements: the deltas distinct, the gammas distinct, and no `delta` equal to any
+/// `gamma`. Nothing else about how either set is structured matters. That's the whole
+/// reason this is safe where the
 /// single-domain Vandermonde wasn't: reusing one FFT domain for both roles is what let
 /// the two roles' shared algebraic structure (`alpha^(n/2) = -1`) leak into an
 /// exploitable relation between columns and rows.
@@ -104,7 +126,7 @@ pub fn make_hyperinvertible_matrix<F: FftField>(n: usize) -> Result<Vec<Vec<F>>,
     // GENERATOR is never itself a domain element, which is exactly what guarantees
     // offset*delta_j never lands back on some other domain element delta_k. That's the
     // whole disjointness property Construction 1 needs; nothing about *which* nonzero
-    // non-domain offset is chosen matters beyond that.
+    // non-domain offset is chosen matters beyond that. The loop below checks it.
     let coset = domain
         .get_coset(F::GENERATOR)
         .ok_or(ShareError::NoSuitableDomain(n))?;
@@ -135,6 +157,12 @@ pub fn make_hyperinvertible_matrix<F: FftField>(n: usize) -> Result<Vec<Vec<F>>,
 
         // M[j][d] = w_d * ell_j / (gamma_j - delta_d), batched over one row at a time.
         let mut denoms: Vec<F> = deltas.iter().map(|&delta_d| gamma_j - delta_d).collect();
+        // A zero denominator means gamma_j is a domain point: the field's generator lies in
+        // the domain (possible only for tiny fields), and Construction 1 does not apply.
+        // `batch_inversion` would leave the zero in place and give a degenerate matrix.
+        if denoms.iter().any(|d| d.is_zero()) {
+            return Err(ShareError::InvalidInput);
+        }
         batch_inversion(&mut denoms);
         for d in 0..n {
             matrix[j][d] = weights[d] * ell_j * denoms[d];
@@ -183,6 +211,32 @@ mod tests {
     use ark_ff::{Field, One, UniformRand, Zero};
     use ark_poly::{DenseUVPolynomial, GeneralEvaluationDomain, Polynomial};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
+
+    /// A field small enough for a zero coefficient to show up in a few samples.
+    #[derive(ark_ff::MontConfig)]
+    #[modulus = "17"]
+    #[generator = "3"]
+    struct F17Config;
+    type F17 = ark_ff::Fp64<ark_ff::MontBackend<F17Config, 1>>;
+
+    #[test]
+    fn test_sharing_polynomial_leading_coefficient_can_be_zero() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let secret = F17::from(5u64);
+        let mut zero_leading = 0;
+        for _ in 0..2000 {
+            let poly = sharing_polynomial(secret, 2, &mut rng);
+            assert!(poly.coeffs.len() <= 3);
+            assert_eq!(poly.coeffs[0], secret);
+            // Normalized: no trailing zero, so arkworks' `degree()` and `+` are safe on it.
+            assert!(!poly.coeffs.last().unwrap().is_zero());
+            if poly.coeffs.len() < 3 {
+                zero_leading += 1;
+            }
+        }
+        // Uniform over 17 values, so about 2000 / 17 = 118 are expected.
+        assert!(zero_leading > 0);
+    }
 
     /// Gaussian elimination over a field: true iff `rows` (a square matrix, given as a
     /// list of equal-length rows) is invertible. Test-only; not meant to be efficient.

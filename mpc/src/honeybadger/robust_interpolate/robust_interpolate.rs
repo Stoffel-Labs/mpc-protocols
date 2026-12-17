@@ -1,15 +1,11 @@
+use super::kernel::{self, KernelError};
 use crate::common::{
-    lagrange_interpolate,
-    share::{shamir::NonRobustShare, ShareError},
+    share::{shamir::NonRobustShare, sharing_polynomial, ShareError},
     SecretSharingScheme, ShamirShare,
 };
-use ark_ff::{FftField, Zero};
-use ark_poly::{
-    univariate::{DenseOrSparsePolynomial, DensePolynomial},
-    DenseUVPolynomial, EvaluationDomain, Polynomial,
-};
+use ark_ff::FftField;
+use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, EvaluationDomain};
 use ark_std::rand::Rng;
-use std::collections::HashSet;
 use std::marker::PhantomData;
 
 use super::*;
@@ -35,6 +31,81 @@ impl<F: FftField> From<NonRobustShare<F>> for RobustShare<F> {
             degree: non_robust.degree,
             _sharetype: PhantomData,
         }
+    }
+}
+
+/// The `n` evaluation points, in party order.
+fn domain_points<F: FftField>(n: usize) -> Result<Vec<F>, InterpolateError> {
+    let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
+        .ok_or(InterpolateError::NoSuitableDomain(n))?;
+    Ok(domain.elements().take(n).collect())
+}
+
+/// The error for a kernel failure, with the message the caller has always seen. `batch`
+/// selects the wording of `batch_recover_secret` over that of `recover_secret`.
+fn kernel_error(
+    e: KernelError,
+    n: usize,
+    degree: usize,
+    t: usize,
+    batch: bool,
+) -> InterpolateError {
+    use InterpolateError::{DecodingError, InvalidInput, PolynomialOperationError};
+    match e {
+        KernelError::TooFewParties => InvalidInput(format!(
+            "n ({}) must be >= 3t + 1 ({}) for Byzantine fault tolerance",
+            n,
+            3 * t + 1
+        )),
+        KernelError::NoShares if batch => InvalidInput("No evaluations provided".to_string()),
+        KernelError::NoShares => InvalidInput("Share slice is empty".to_string()),
+        KernelError::EmptyBatch => InvalidInput("Empty batch".to_string()),
+        KernelError::InconsistentWidths => InvalidInput("Inconsistent batch widths".to_string()),
+        KernelError::DegreeMismatch => InterpolateError::ShareError(ShareError::DegreeMismatch),
+        KernelError::DuplicateId if batch => InvalidInput("Duplicate sender id".to_string()),
+        KernelError::DuplicateId => InvalidInput("Duplicate share Ids".to_string()),
+        KernelError::IdOutOfRange(id) if batch => {
+            InvalidInput(format!("Sender id {} out of range (n = {})", id, n))
+        }
+        KernelError::IdOutOfRange(id) => InvalidInput(format!(
+            "Share id {} is out of range: expected 0 <= id < n (n = {})",
+            id, n
+        )),
+        KernelError::TooFewShares(given) if batch => InvalidInput(format!(
+            "Not enough evaluations ({}) for degree {} and t {} (need {})",
+            given,
+            degree,
+            t,
+            degree + t + 1
+        )),
+        KernelError::TooFewShares(given) => InvalidInput(format!(
+            "Not enough shares provided ({}) to attempt decoding for t={}. At least {} shares are required.",
+            given,
+            t,
+            degree + t + 1
+        )),
+        KernelError::Malformed => InvalidInput("Malformed input to the decoder".to_string()),
+        KernelError::ZeroDenominator => PolynomialOperationError(
+            "Denominator evaluated to zero during interpolation basis calculation".into(),
+        ),
+        KernelError::DivisionFailed => PolynomialOperationError("Division failed".to_string()),
+        KernelError::NotDivisible => {
+            PolynomialOperationError("A(x) not perfectly divisible by (x - x_i)".into())
+        }
+        KernelError::TooFewMatches => {
+            DecodingError("Not enough shares matched the interpolated polynomial".into())
+        }
+        KernelError::GaoFailed => {
+            DecodingError("Failed to recover message polynomial from g(x)/v(x)".into())
+        }
+        KernelError::DecodingFailed => {
+            DecodingError("Online Error Correction failed to find a valid polynomial".into())
+        }
+        KernelError::WidthExceeded(count) => InvalidInput(format!(
+            "recovered polynomial has {} coefficients, exceeding the declared width {}",
+            count,
+            degree + 1
+        )),
     }
 }
 
@@ -65,8 +136,7 @@ impl<F: FftField> SecretSharingScheme<F> for RobustShare<F> {
         let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
             .ok_or_else(|| InterpolateError::NoSuitableDomain(n))?;
 
-        let mut poly = DensePolynomial::<F>::rand(degree, rng);
-        poly.coeffs[0] = secret;
+        let poly = sharing_polynomial(secret, degree, rng);
         // Evaluate the polynomial over the domain
         let evals = domain.fft(&poly);
 
@@ -82,12 +152,12 @@ impl<F: FftField> SecretSharingScheme<F> for RobustShare<F> {
     }
 
     /// Full robust interpolation combining optimistic decoding and error correction
+    /// (`kernel::recover_secret`).
     ///
     /// # Arguments
     /// * `n` - total number of shares
     /// * `t` - maximum number of errors
-    /// * `d` - degree of the original polynomial
-    /// * `shares` - (index, value) pairs, unordered
+    /// * `shares` - shares of one polynomial, unordered
     ///
     /// # Returns
     /// * `Ok((poly, poly(0)))` if decoding succeeds, or `Err(InterpolateError)` otherwise
@@ -96,177 +166,25 @@ impl<F: FftField> SecretSharingScheme<F> for RobustShare<F> {
         n: usize,
         t: usize,
     ) -> Result<(Vec<Self::SecretType>, Self::SecretType), InterpolateError> {
-        // n >= 3t + 1 is required for Byzantine fault tolerance
-        if n < 3 * t + 1 {
-            return Err(InterpolateError::InvalidInput(format!(
-                "n ({}) must be >= 3t + 1 ({}) for Byzantine fault tolerance",
-                n,
-                3 * t + 1
-            )));
-        }
+        let ids: Vec<usize> = shares.iter().map(|s| s.id).collect();
+        let degrees: Vec<usize> = shares.iter().map(|s| s.degree).collect();
+        let vals: Vec<F> = shares.iter().map(|s| s.share[0]).collect();
+        let mut order: Vec<usize> = (0..shares.len()).collect();
+        order.sort_by_key(|&j| ids[j]);
+        let degree = degrees.first().copied().unwrap_or(0);
 
-        if shares.is_empty() {
-            return Err(InterpolateError::InvalidInput(
-                "Share slice is empty".to_string(),
-            ));
-        }
-        let degree = shares[0].degree;
-        if !shares.iter().all(|share| share.degree == degree) {
-            return Err(InterpolateError::ShareError(ShareError::DegreeMismatch));
-        };
-
-        let mut seen = HashSet::new();
-        if !shares.iter().all(|s| seen.insert(s.id)) {
-            return Err(InterpolateError::InvalidInput(
-                "Duplicate share Ids".to_string(),
-            ));
-        }
-
-        for s in shares {
-            if s.id >= n {
-                return Err(InterpolateError::InvalidInput(format!(
-                    "Share id {} is out of range: expected 0 <= id < n (n = {})",
-                    s.id, n
-                )));
-            }
-        }
-
-        let share_len = shares.len();
-        if share_len < degree + t + 1 {
-            return Err(InterpolateError::InvalidInput(format!(
-            "Not enough shares provided ({}) to attempt decoding for t={}. At least {} shares are required.",
-            share_len,
-            t,
-            degree + t + 1
-        )));
-        }
-
-        let mut sorted_shares = shares.to_vec();
-        sorted_shares.sort_by_key(|i| i.id);
-
-        // === Step 1: Optimistic decoding attempt ===
-        if let Ok(poly) = robust_interpolate_fnt(t, n, &sorted_shares[..degree + t + 1]) {
-            return Ok((poly.coeffs.clone(), poly.evaluate(&F::zero())));
-        }
-        // === Step 2: Fall back to online error correction ===
-        let poly = oec_decode(n, t, sorted_shares.to_vec());
-        match poly {
-            Ok(p) => Ok((p.0.coeffs.clone(), p.1)),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// Computes the formal derivative of a polynomial.
-///
-/// # Returns
-/// - an empty polynomial if the input polynomial has degree 0 or is empty.
-fn poly_derivative<F: FftField>(poly: &DensePolynomial<F>) -> DensePolynomial<F> {
-    if poly.coeffs.len() <= 1 {
-        return DensePolynomial::from_coefficients_vec(vec![]);
-    }
-
-    let derived_coeffs: Vec<F> = poly
-        .coeffs
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, coeff)| F::from(i as u64) * coeff)
-        .collect();
-
-    DensePolynomial::from_coefficients_vec(derived_coeffs)
-}
-
-/// Divides a `numerator` polynomial by a `denominator` polynomial, returning the quotient and remainder.
-/// # Errors
-/// - `InterpolateError::PolynomialOperationError` if the polynomial division fails (e.g., if the denominator is a zero polynomial).
-fn div_with_remainder<F: FftField>(
-    numerator: &DensePolynomial<F>,
-    denominator: &DensePolynomial<F>,
-) -> Result<(DensePolynomial<F>, DensePolynomial<F>), InterpolateError> {
-    let a = DenseOrSparsePolynomial::from(numerator.clone());
-    let b = DenseOrSparsePolynomial::from(denominator.clone());
-    let (q, r) = a
-        .divide_with_q_and_r(&b)
-        .ok_or_else(|| InterpolateError::PolynomialOperationError("Division failed".to_string()))?;
-    Ok((DensePolynomial::from(q), DensePolynomial::from(r)))
-}
-
-///Optimistically interpolates a polynomial from an arbitrary subset of t + 1 shares and checks on all
-/// 2t+1 shares given
-/// Based on https://pagespro.isae-supaero.fr/IMG/pdf/FNT_submitted.pdf
-/// # Arguments
-/// * n - total number of shares
-/// * t - number of malicious parties
-/// * shares - List of (index, value) pairs representing received shares vi = v(αi)
-///
-/// # Returns
-/// * `Ok(polynomial)` if successful
-/// * `Err(InterpolateError)` if decoding fails
-fn robust_interpolate_fnt<F: FftField>(
-    t: usize,
-    n: usize,
-    shares: &[RobustShare<F>],
-) -> Result<DensePolynomial<F>, InterpolateError> {
-    let degree = shares[0].degree;
-    let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
-        .ok_or(InterpolateError::NoSuitableDomain(n))?;
-    let subset = &shares[..=degree];
-    let xs: Vec<F> = subset.iter().map(|s| domain.element(s.id)).collect();
-    let ys: Vec<F> = subset.iter().map(|s| s.share[0]).collect();
-
-    // Step 1: Compute A(x) = ∏ (x - x_i)
-    let mut a_poly = DensePolynomial::from_coefficients_slice(&[F::one()]);
-    for &x in &xs {
-        let xi_poly = DensePolynomial::from_coefficients_slice(&[-x, F::one()]);
-        a_poly = &a_poly * &xi_poly;
-    }
-
-    // Step 2: Compute A'(x)
-    let a_derivative = poly_derivative(&a_poly);
-
-    // Step 3: Build P(x) = sum_i y_i * A(x) / (A'(x_i) * (x - x_i))
-    let mut interpolated = DensePolynomial::from_coefficients_slice(&[F::zero()]);
-    for (i, &x_i) in xs.iter().enumerate() {
-        let denom = a_derivative.evaluate(&x_i);
-        if denom.is_zero() {
-            return Err(InterpolateError::PolynomialOperationError(
-                "Denominator evaluated to zero during interpolation basis calculation".into(),
-            ));
-        }
-
-        let scalar = ys[i] / denom;
-
-        // A(x) / (x - x_i)
-        let term_divisor = DensePolynomial::from_coefficients_slice(&[-x_i, F::one()]);
-        let (basis_poly, rem) = div_with_remainder(&a_poly, &term_divisor)?;
-        if !rem.is_zero() {
-            return Err(InterpolateError::PolynomialOperationError(
-                "A(x) not perfectly divisible by (x - x_i)".into(),
-            ));
-        }
-
-        interpolated = &interpolated + &(&basis_poly * scalar);
-    }
-
-    // Step 4: Verify agreement
-    let valid_count = shares
-        .iter()
-        .map(|s| (domain.element(s.id), s.share))
-        .filter(|(x, y)| interpolated.evaluate(x) == y[0])
-        .count();
-
-    if valid_count >= degree + t + 1 {
-        Ok(interpolated)
-    } else {
-        Err(InterpolateError::DecodingError(
-            "Not enough shares matched the interpolated polynomial".into(),
-        ))
+        // Checked before fetching the points, which cost O(n). The kernel fetches g0 itself,
+        // only if error correction runs.
+        kernel::check_shares(&ids, &degrees, &order, n, t)
+            .map_err(|e| kernel_error(e, n, degree, t, false))?;
+        let pts = domain_points::<F>(n)?;
+        kernel::recover_secret::<F, DensePolynomial<F>>(&ids, &degrees, &vals, &order, &pts, t)
+            .map_err(|e| kernel_error(e, n, degree, t, false))
     }
 }
 
 /// Batched analogue of [`SecretSharingScheme::recover_secret`] for the `(sender_id, values)`
-/// representation used by batch reconstruction.
+/// representation used by batch reconstruction (`kernel::batch_recover_secret`).
 ///
 /// `evals_by_sender[i]` is `(sender_id, values)` where `values[c]` is that sender's evaluation of
 /// the `c`-th independent degree-`degree` polynomial. All inner vectors must have the same length
@@ -274,280 +192,27 @@ fn robust_interpolate_fnt<F: FftField>(
 ///
 /// The Lagrange interpolation basis depends only on the evaluation points (the sender ids), which
 /// are identical across chunks, so it is built **once** and applied to every chunk as a linear
-/// combination — instead of rebuilding `A(x)` and the per-point polynomial divisions for each chunk
-/// as the per-chunk `recover_secret` loop does. Each chunk is still verified against all
-/// `degree + t + 1` evaluations; any chunk failing the optimistic check falls back to the full
-/// robust `recover_secret` (OEC/Gao) path for that chunk alone, passing every evaluation so OEC can
-/// use the extras. This preserves the exact `t`-fault tolerance of `recover_secret` while removing
-/// the redundant per-chunk fixed cost (the part that made per-chunk `recover_secret`'s ~28 µs scale
-/// `O(batch_len)` instead of `O(1) + batch_len · O(degree)`).
+/// combination. Each chunk is still verified against all `degree + t + 1` evaluations; any chunk
+/// failing the optimistic check falls back to the full robust (OEC/Gao) path for that chunk
+/// alone, passing every evaluation so OEC can use the extras. This preserves the exact `t`-fault
+/// tolerance of `recover_secret`.
 pub fn batch_recover_secret<F: FftField>(
     evals_by_sender: &[(usize, Vec<F>)],
     n: usize,
     degree: usize,
     t: usize,
 ) -> Result<Vec<Vec<F>>, InterpolateError> {
-    if n < 3 * t + 1 {
-        return Err(InterpolateError::InvalidInput(format!(
-            "n ({}) must be >= 3t + 1 ({}) for Byzantine fault tolerance",
-            n,
-            3 * t + 1
-        )));
-    }
-    if evals_by_sender.is_empty() {
-        return Err(InterpolateError::InvalidInput(
-            "No evaluations provided".to_string(),
-        ));
-    }
-    let batch_len = evals_by_sender[0].1.len();
-    if batch_len == 0 {
-        return Err(InterpolateError::InvalidInput("Empty batch".to_string()));
-    }
-    if !evals_by_sender.iter().all(|(_, v)| v.len() == batch_len) {
-        return Err(InterpolateError::InvalidInput(
-            "Inconsistent batch widths".to_string(),
-        ));
-    }
+    // Callers accumulate evaluations in arrival order.
+    let mut order: Vec<usize> = (0..evals_by_sender.len()).collect();
+    order.sort_by_key(|&j| evals_by_sender[j].0);
 
-    // Sort by sender id (callers accumulate evaluations in arrival order) and validate ids.
-    let mut sorted: Vec<(usize, &Vec<F>)> =
-        evals_by_sender.iter().map(|(id, v)| (*id, v)).collect();
-    sorted.sort_by_key(|(id, _)| *id);
-
-    let mut seen = HashSet::new();
-    for (id, _) in &sorted {
-        if !seen.insert(*id) {
-            return Err(InterpolateError::InvalidInput(
-                "Duplicate sender id".to_string(),
-            ));
-        }
-        if *id >= n {
-            return Err(InterpolateError::InvalidInput(format!(
-                "Sender id {} out of range (n = {})",
-                id, n
-            )));
-        }
-    }
-
-    let needed = degree + t + 1;
-    if sorted.len() < needed {
-        return Err(InterpolateError::InvalidInput(format!(
-            "Not enough evaluations ({}) for degree {} and t {} (need {})",
-            sorted.len(),
-            degree,
-            t,
-            needed
-        )));
-    }
-
-    let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
-        .ok_or(InterpolateError::NoSuitableDomain(n))?;
-
-    // The lowest (degree + 1) senders define the optimistic interpolation subset — matches
-    // `robust_interpolate_fnt`, which interpolates from `shares[..=degree]` on the id-sorted slice.
-    let m = degree + 1;
-    let subset_xs: Vec<F> = (0..m).map(|i| domain.element(sorted[i].0)).collect();
-
-    // Build the Lagrange basis {L_i(x)} for the subset ONCE:
-    //   A(x) = prod_i (x - x_i),  L_i(x) = A(x) / ((x - x_i) * A'(x_i)).
-    let mut a_poly = DensePolynomial::from_coefficients_slice(&[F::one()]);
-    for &x in &subset_xs {
-        a_poly = &a_poly * &DensePolynomial::from_coefficients_slice(&[-x, F::one()]);
-    }
-    let a_derivative = poly_derivative(&a_poly);
-
-    let mut basis: Vec<DensePolynomial<F>> = Vec::with_capacity(m);
-    for &x_i in &subset_xs {
-        let denom = a_derivative.evaluate(&x_i);
-        if denom.is_zero() {
-            return Err(InterpolateError::PolynomialOperationError(
-                "Denominator evaluated to zero during interpolation basis calculation".into(),
-            ));
-        }
-        let inv = F::one() / denom;
-        let divisor = DensePolynomial::from_coefficients_slice(&[-x_i, F::one()]);
-        let (basis_poly, rem) = div_with_remainder(&a_poly, &divisor)?;
-        if !rem.is_zero() {
-            return Err(InterpolateError::PolynomialOperationError(
-                "A(x) not perfectly divisible by (x - x_i)".into(),
-            ));
-        }
-        basis.push(&basis_poly * inv);
-    }
-
-    // Points used for verification: the lowest `needed` sender evaluations.
-    let verify_xs: Vec<F> = (0..needed).map(|s| domain.element(sorted[s].0)).collect();
-
-    // Flatten the Lagrange basis into pure field arithmetic so the per-chunk apply is a pair of
-    // matrix-vector products with zero polynomial allocation:
-    //   recovery      coeffs[k] = sum_i y_i * L_i[k]     (L_i[k] = basis[i].coeffs[k])
-    //   verification  P(x_s)    = sum_i y_i * L_i(x_s)   (== y_s on the honest path)
-    // Both depend only on the (already id-sorted) sender points, so they are computed ONCE and
-    // reused for every chunk — identical to building `candidate = sum y_i * L_i` and evaluating it
-    // (polynomial evaluation is linear), but without the per-chunk `DensePolynomial` allocations
-    // and Horner evaluations that made the honest path allocation-heavy. The optimistic path needs
-    // all `needed` verify points to agree (there are exactly `needed`), so the first mismatch
-    // short-circuits into the per-chunk robust fallback, which is unchanged.
-    let basis_coeffs: Vec<&[F]> = basis.iter().map(|p| p.coeffs.as_slice()).collect();
-    let mut verify_matrix = vec![F::zero(); needed * m]; // row-major [needed][m]
-    for s in 0..needed {
-        let xs = verify_xs[s];
-        let row = &mut verify_matrix[s * m..(s + 1) * m];
-        for (i, slot) in row.iter_mut().enumerate() {
-            *slot = basis[i].evaluate(&xs);
-        }
-    }
-
-    let mut results: Vec<Vec<F>> = Vec::with_capacity(batch_len);
-    for c in 0..batch_len {
-        // Verification: candidate(verify_xs[s]) must equal sorted[s].1[c] for all s in 0..needed.
-        let mut ok = true;
-        for s in 0..needed {
-            let row = &verify_matrix[s * m..(s + 1) * m];
-            let mut acc = F::zero();
-            for i in 0..m {
-                acc += row[i] * sorted[i].1[c];
-            }
-            if acc != sorted[s].1[c] {
-                ok = false;
-                break;
-            }
-        }
-
-        if ok {
-            // Recovery: coeffs[k] = sum_i y_i * L_i[k].
-            let mut coeffs = vec![F::zero(); degree + 1];
-            for k in 0..=degree {
-                let mut acc = F::zero();
-                for i in 0..m {
-                    let bik = basis_coeffs[i].get(k).copied().unwrap_or(F::zero());
-                    acc += bik * sorted[i].1[c];
-                }
-                coeffs[k] = acc;
-            }
-            results.push(coeffs);
-        } else {
-            // Fall back to the full robust path for this chunk alone — identical to the pre-batch
-            // handler's per-chunk `recover_secret` call, including the OEC/Gao error-correction
-            // path. Preserves exact t-fault tolerance.
-            let shares: Vec<RobustShare<F>> = sorted
-                .iter()
-                .map(|(id, vals)| RobustShare::new(vals[c], *id, degree))
-                .collect();
-            let (mut coeffs, _) = RobustShare::recover_secret(&shares, n, t)?;
-            // `recover_secret` returns *normalized* coefficients: ark-poly drops trailing
-            // zeros, so a chunk whose top secret is zero comes back short and an all-zero
-            // chunk comes back empty. The protocol width is `degree + 1`, never `deg(P) + 1` —
-            // without this the flattened batch shifts every value after a short chunk. The
-            // optimistic branch above already allocates the full width.
-            if coeffs.len() > degree + 1 {
-                return Err(InterpolateError::InvalidInput(format!(
-                    "recovered polynomial has {} coefficients, exceeding the declared width {}",
-                    coeffs.len(),
-                    degree + 1
-                )));
-            }
-            coeffs.resize(degree + 1, F::zero());
-            results.push(coeffs);
-        }
-    }
-
-    Ok(results)
-}
-
-/// Decodes a Reed-Solomon codeword with known erasure positions using Gao's algorithm.
-///
-/// https://www.math.clemson.edu/~sgao/papers/RS.pdf
-/// # Arguments
-/// * `received` - Shares
-/// * `k` - Original message length in paper but for our usecase (t+1) i.e number of coefficients
-/// * `n` - Codeword length or number of parties
-/// * `erasure_positions` - Indices of erasures in the received vector
-///
-/// # Returns
-/// * `Ok(Vec<F>)` if decoding succeeds, or `Err(InterpolateError)` if it fails
-fn gao_rs_decode<F: FftField>(
-    received: &[F],
-    k: usize,
-    n: usize,
-    erasure_positions: &[usize],
-) -> Result<Vec<F>, InterpolateError> {
-    if k > n {
-        return Err(InterpolateError::InvalidInput(format!(
-            "k ({}) must be less than or equal to n ({})",
-            k, n
-        )));
-    }
-    let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
-        .ok_or(InterpolateError::NoSuitableDomain(n))?;
-
-    let s_set: HashSet<usize> = erasure_positions.iter().copied().collect();
-    let s = s_set.len();
-
-    // Construct the erasure locator polynomial: s(x) = ∏ (x - a_i)
-    let s_poly = s_set.iter().fold(
-        DensePolynomial::from_coefficients_slice(&[F::one()]),
-        |acc, &i| {
-            let xi = domain.element(i);
-            &acc * &DensePolynomial::from_coefficients_slice(&[-xi, F::one()])
-        },
-    );
-
-    // Step 1: Interpolate g₁(x) directly from known (x, y) pairs using Lagrange
-    let known_points: Vec<_> = (0..n)
-        .filter(|i| !s_set.contains(i))
-        .map(|i| (domain.element(i), received[i]))
-        .collect();
-
-    let (x_vals, y_vals): (Vec<F>, Vec<F>) = known_points.iter().cloned().unzip();
-    //To do: need to make this efficient
-    let g1 = lagrange_interpolate(&x_vals, &y_vals)?;
-
-    // Step 2 : Define g₀(x) = ∏ (x - aᵢ)
-    let x_a_prod = compute_g0_from_domain(n);
-    let g0 = &x_a_prod / &s_poly;
-
-    // Step 3: Extended Euclidean algorithm: find g(x) and v(x) such that g = f * v
-    let threshold = (n - s + k) / 2;
-
-    let (mut r0, mut r1) = (g0.clone(), g1.clone());
-    let (mut s0, mut s1) = (
-        DensePolynomial::from_coefficients_slice(&[F::one()]),
-        DensePolynomial::zero(),
-    );
-    let (mut t0, mut t1) = (
-        DensePolynomial::zero(),
-        DensePolynomial::from_coefficients_slice(&[F::one()]),
-    );
-
-    while r1.degree() >= threshold {
-        let q = &r0 / &r1;
-        let r = &r0 - &q * &r1;
-        let s = &s0 - &q * &s1;
-        let t = &t0 - &q * &t1;
-
-        r0 = r1;
-        r1 = r;
-        s0 = s1;
-        s1 = s;
-        t0 = t1;
-        t1 = t;
-    }
-
-    let g = r1;
-    let v = t1;
-
-    // Recover message polynomial f(x) = g(x) / v(x)
-    let quotient = &g / &v;
-    let remainder = &g - &quotient * &v;
-
-    if remainder.is_zero() && quotient.degree() < k {
-        Ok(quotient.coeffs.clone())
-    } else {
-        Err(InterpolateError::DecodingError(
-            "Failed to recover message polynomial from g(x)/v(x)".into(),
-        ))
-    }
+    // Checked before fetching the points, which cost O(n). The kernel fetches g0 itself, only
+    // if a chunk needs error correction.
+    kernel::check_batch(evals_by_sender, &order, n, degree, t)
+        .map_err(|e| kernel_error(e, n, degree, t, true))?;
+    let pts = domain_points::<F>(n)?;
+    kernel::batch_recover_secret::<F, DensePolynomial<F>>(evals_by_sender, &order, &pts, degree, t)
+        .map_err(|e| kernel_error(e, n, degree, t, true))
 }
 
 pub fn compute_g0_from_domain<F: FftField>(n: usize) -> DensePolynomial<F> {
@@ -576,74 +241,68 @@ pub fn compute_g0_from_domain<F: FftField>(n: usize) -> DensePolynomial<F> {
     crate::common::store_g0_polynomial(n, g0.clone());
     g0
 }
-/// Implements OEC decoding by incrementally increasing the number of shares until decoding succeeds.
-/// https://eprint.iacr.org/2012/517.pdf
-///
-/// To do : Replace this with a store that is constantly updating or else make sure to call the func again
-/// with an updated list
-/// # Arguments
-/// * n - total number of shares
-/// * t - Maximum number of corrupted shares
-/// * mut shares - List of (index, value) pairs representing received shares vi = v(αi)
-///
-/// # Returns
-/// * `Ok((polynomial, value_at_0))` if successful
-/// * `Err(InterpolateError)` if decoding fails
+
+/// The kernel functions under their previous names and signatures, for the tests below.
+#[cfg(test)]
+fn poly_derivative<F: FftField>(poly: &DensePolynomial<F>) -> DensePolynomial<F> {
+    kernel::poly_derivative(poly)
+}
+
+#[cfg(test)]
+fn robust_interpolate_fnt<F: FftField>(
+    t: usize,
+    n: usize,
+    shares: &[RobustShare<F>],
+) -> Result<DensePolynomial<F>, InterpolateError> {
+    let degree = shares[0].degree;
+    let pts = domain_points::<F>(n)?;
+    let ids: Vec<usize> = shares.iter().map(|s| s.id).collect();
+    let vals: Vec<F> = shares.iter().map(|s| s.share[0]).collect();
+    kernel::robust_interpolate_fnt(&pts, &ids, &vals, degree, t)
+        .map_err(|e| kernel_error(e, n, degree, t, false))
+}
+
+#[cfg(test)]
+fn gao_rs_decode<F: FftField>(
+    received: &[F],
+    k: usize,
+    n: usize,
+    erasure_positions: &[usize],
+) -> Result<Vec<F>, InterpolateError> {
+    let pts = domain_points::<F>(n)?;
+    let mut erased = vec![false; n];
+    for &i in erasure_positions {
+        erased[i] = true;
+    }
+    kernel::gao_rs_decode(&pts, received, &erased, k, &compute_g0_from_domain::<F>(n))
+        .map(|poly: DensePolynomial<F>| poly.coeffs)
+        .map_err(|e| kernel_error(e, n, k.saturating_sub(1), 0, false))
+}
+
+#[cfg(test)]
 fn oec_decode<F: FftField>(
     n: usize,
     t: usize,
     shares: Vec<RobustShare<F>>,
 ) -> Result<(DensePolynomial<F>, F), InterpolateError> {
-    let domain = crate::common::get_or_create_evaluation_domain::<F>(n)
-        .ok_or(InterpolateError::NoSuitableDomain(n))?;
+    use ark_poly::Polynomial;
     let degree = shares[0].degree;
-
-    // Iterate, increasing the number of shares considered (r) to handle more erasures/errors
-    for r in 1..=t {
-        let required = degree + t + 1 + r;
-        if shares.len() < required {
-            break;
-        }
-
-        let subset = &shares[..required];
-        let mut received = vec![F::zero(); n];
-        let mut erasures = vec![];
-
-        // Populate `received` and `erasures` based on the current subset of shares
-        for i in 0..n {
-            if let Some(val) = subset.iter().find(|s| s.id == i) {
-                received[i] = val.share[0];
-            } else {
-                erasures.push(i);
-            }
-        }
-
-        // Attempt Reed-Solomon decoding (Gao's algorithm is used for this)
-        // t+1 is the expected number of coefficients (degree t polynomial)
-        if let Ok(coeffs) = gao_rs_decode(&received, degree + 1, n, &erasures) {
-            let poly = DensePolynomial::from_coefficients_vec(coeffs);
-
-            // Verify if the interpolated polynomial matches a sufficient number of original shares
-            let matched = subset
-                .iter()
-                .filter(|s| poly.evaluate(&domain.element(s.id)) == s.share[0])
-                .count();
-
-            // If enough shares match, the decoding is considered successful
-            if matched >= degree + t + 1 {
-                return Ok((poly.clone(), poly.evaluate(&F::zero())));
-            }
-        }
-    }
-    Err(InterpolateError::DecodingError(
-        "Online Error Correction failed to find a valid polynomial".into(),
-    ))
+    let pts = domain_points::<F>(n)?;
+    let ids: Vec<usize> = shares.iter().map(|s| s.id).collect();
+    let vals: Vec<F> = shares.iter().map(|s| s.share[0]).collect();
+    kernel::oec_decode(&pts, &ids, &vals, degree, t)
+        .map(|poly: DensePolynomial<F>| {
+            let at_zero = poly.evaluate(&F::zero());
+            (poly, at_zero)
+        })
+        .map_err(|e| kernel_error(e, n, degree, t, false))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use ark_bls12_381::Fr;
-    use ark_poly::GeneralEvaluationDomain;
+    use ark_ff::Zero;
+    use ark_poly::{GeneralEvaluationDomain, Polynomial};
     use ark_std::test_rng;
 
     /// Pins the share counts the reveal handlers' retry logic is built on: with one corrupted

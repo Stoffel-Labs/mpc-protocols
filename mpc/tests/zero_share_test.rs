@@ -38,7 +38,7 @@ async fn test_recover_secret_zero_polynomial() {
         secret.is_zero(),
         "zero polynomial must have zero constant term"
     );
-    assert_eq!(poly.degree(), 2 * t, "degree must be exactly 2t");
+    assert!(poly.degree() <= 2 * t, "degree must be at most 2t");
 }
 
 /// Non-zero polynomial → constant term is not zero → ok=false
