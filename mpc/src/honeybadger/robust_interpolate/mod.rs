@@ -1,3 +1,4 @@
+pub(crate) mod kernel;
 pub mod robust_interpolate;
 
 use crate::common::share::ShareError;
