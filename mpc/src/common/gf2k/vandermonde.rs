@@ -95,6 +95,37 @@ mod tests {
     use super::super::field::{Gf256, Gf2kDomain};
     use super::*;
 
+    // STO-1040: for n=16, t=5 the checker rows must retain independent
+    // constraints on every set of five dealers after five checks are lost.
+    #[test]
+    fn gf256_checker_rows_retain_rank_at_sixteen_parties() {
+        const N: usize = 16;
+        const T: usize = 5;
+        let matrix = make_hyper_invertible::<Gf256>(N).unwrap();
+        for mask in (0..1u32 << N).filter(|m| m.count_ones() == T as u32) {
+            let dealers: Vec<_> = (0..N).filter(|j| mask & (1 << j) != 0).collect();
+            let mut rows: Vec<Vec<_>> = (T + 1..N)
+                .filter(|i| mask & (1 << i) == 0)
+                .map(|i| dealers.iter().map(|&j| matrix[i][j]).collect())
+                .collect();
+            for col in 0..T {
+                let pivot = (col..rows.len())
+                    .find(|&i| !rows[i][col].is_zero())
+                    .unwrap_or_else(|| panic!("dependent checker columns for {dealers:?}"));
+                rows.swap(col, pivot);
+                let (head, tail) = rows.split_at_mut(col + 1);
+                let pivot = &head[col];
+                let inverse = pivot[col].inverse().unwrap();
+                for row in tail {
+                    let scale = row[col] * inverse;
+                    for j in col..T {
+                        row[j] = row[j] + scale * pivot[j];
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_make_vandermonde_basic() {
         let n = 4;
