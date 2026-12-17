@@ -1,11 +1,11 @@
 use crate::common::{
     lagrange_interpolate,
-    share::{shamir::Shamirshare, ShareError},
+    share::{shamir::Shamirshare, sharing_polynomial, ShareError},
     SecretSharingScheme,
 };
 use ark_ec::CurveGroup;
 use ark_ff::FftField;
-use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial, Polynomial};
+use ark_poly::Polynomial;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::rand::Rng;
 use std::ops::{Mul, Sub};
@@ -61,9 +61,13 @@ impl<F: FftField, G: CurveGroup<ScalarField = F>> FeldmanShamirShare<F, G> {
         let mut polynomials = Vec::with_capacity(secrets.len());
         let mut coefficients = Vec::with_capacity(secrets.len() * (degree + 1));
         for secret in secrets {
-            let mut polynomial = DensePolynomial::rand(degree, rng);
-            polynomial[0] = *secret;
+            let polynomial = sharing_polynomial(*secret, degree, rng);
             coefficients.extend_from_slice(&polynomial.coeffs);
+            // Zero top coefficients are trimmed; commit to exactly `degree + 1`.
+            coefficients.resize(
+                coefficients.len() + (degree + 1 - polynomial.coeffs.len()),
+                F::zero(),
+            );
             polynomials.push(polynomial);
         }
 
